@@ -65,6 +65,9 @@ Install the bundled user-level `systemd` timer:
 ```
 
 That enables a `youtube-hdr-editor.timer` which runs `yarn rerun` every 10 minutes.
+The generated service also has a 15-minute timeout so a wedged browser run cannot
+block later timer ticks indefinitely. Override it when installing with
+`YOUTUBE_HDR_SERVICE_TIMEOUT_SECONDS=<seconds>`.
 
 Useful commands:
 

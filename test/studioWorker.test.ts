@@ -2,33 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildStudioEditorUrl,
-  hasInlineEditProcessingSignal,
+  CHROMIUM_IGNORED_DEFAULT_ARGS,
   hasYouTubeSignInPrompt,
   isSignInRequiredUrl,
+  STUDIO_PROCESSING_SIGNAL_SELECTORS,
 } from "../src/studioWorker.ts";
 
-test("detects inline edit processing status from page payload", () => {
-  assert.equal(
-    hasInlineEditProcessingSignal(
-      "{\"inlineEditProcessingStatus\":\"VIDEO_PROCESSING_STATUS_PROCESSING\"}",
-    ),
-    true,
-  );
-});
-
-test("detects inline edit processing checks summary from page payload", () => {
-  assert.equal(
-    hasInlineEditProcessingSignal(
-      "{\"checksSummary\":{\"status\":\"UPLOAD_CHECKS_DATA_SUMMARY_STATUS_INLINE_EDIT_IN_PROGRESS\"}}",
-    ),
-    true,
-  );
-});
-
-test("ignores unrelated payload content", () => {
-  assert.equal(
-    hasInlineEditProcessingSignal("{\"status\":\"VIDEO_STATUS_PROCESSED\"}"),
-    false,
+test("uses only structural Studio processing selectors", () => {
+  assert.deepEqual(
+    STUDIO_PROCESSING_SIGNAL_SELECTORS,
+    [
+      "ytve-app[is-processing]",
+      "ytve-editing-progress",
+      "ytcp-video-upload-progress-hover[progress-type='PROCESSING']",
+      "ytve-control-bar tp-yt-paper-progress:not([hidden])",
+    ],
   );
 });
 
@@ -59,5 +47,12 @@ test("does not treat ordinary Studio page text as sign-in prompt", () => {
   assert.equal(
     hasYouTubeSignInPrompt("YouTube Studio Video details Editor Analytics Comments"),
     false,
+  );
+});
+
+test("keeps unattended Chromium on Playwright's non-interactive keychain defaults", () => {
+  assert.deepEqual(
+    CHROMIUM_IGNORED_DEFAULT_ARGS,
+    ["--disable-sync"],
   );
 });

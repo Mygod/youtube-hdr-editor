@@ -6,6 +6,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_NAME="youtube-hdr-editor"
 INTERVAL_MINUTES="${1:-10}"
+SERVICE_TIMEOUT_SECONDS="${YOUTUBE_HDR_SERVICE_TIMEOUT_SECONDS:-900}"
 NODE_BIN="$(command -v node || true)"
 YARN_BIN="$(command -v yarn || true)"
 YT_DLP_BIN="$(command -v yt-dlp || true)"
@@ -30,6 +31,11 @@ if ! [[ "${INTERVAL_MINUTES}" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
+if ! [[ "${SERVICE_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "YOUTUBE_HDR_SERVICE_TIMEOUT_SECONDS must be a positive integer number of seconds" >&2
+  exit 1
+fi
+
 mkdir -p "${USER_SYSTEMD_DIR}"
 
 SERVICE_PATH="${USER_SYSTEMD_DIR}/${UNIT_NAME}.service"
@@ -49,6 +55,8 @@ Type=oneshot
 WorkingDirectory=${REPO_DIR}
 Environment=PATH=${RUNTIME_PATH}
 ExecStart=${YARN_BIN} rerun
+TimeoutStartSec=${SERVICE_TIMEOUT_SECONDS}s
+TimeoutStopSec=30s
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

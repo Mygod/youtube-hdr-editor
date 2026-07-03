@@ -6,9 +6,8 @@ import type { Browser, BrowserContext, BrowserType, Locator, Page } from "playwr
 import { ensureDir, sanitizeFileComponent, timestampLabel } from "./fs-utils.ts";
 import type { BadgeState, StudioResult, StudioRunOptions } from "./types.ts";
 
-const CHROMIUM_IGNORED_DEFAULT_ARGS = [
+export const CHROMIUM_IGNORED_DEFAULT_ARGS = [
   "--disable-sync",
-  "--password-store=basic",
 ];
 const CHROMIUM_STUDIO_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.101 Safari/537.36";
@@ -36,17 +35,11 @@ const APPROVE_CUT_BUTTON_SELECTORS = [
   `ytve-trim-options-panel #approve-cut-button`,
   `ytve-timeline-markers [button-type='APPROVE'] [role='button']`,
 ];
-const POST_SAVE_PROCESSING_SIGNAL_SELECTORS = [
+export const STUDIO_PROCESSING_SIGNAL_SELECTORS = [
   "ytve-app[is-processing]",
   "ytve-editing-progress",
   "ytcp-video-upload-progress-hover[progress-type='PROCESSING']",
   "ytve-control-bar tp-yt-paper-progress:not([hidden])",
-  "ytve-toast[shown]",
-];
-const INLINE_EDIT_SIGNAL_TOKENS = [
-  "\"inlineEditProcessingStatus\":\"VIDEO_PROCESSING_STATUS_PROCESSING\"",
-  "UPLOAD_CHECKS_DATA_SUMMARY_STATUS_INLINE_EDIT_IN_PROGRESS",
-  "UPLOAD_CHECKS_DATA_COPYRIGHT_STATUS_INLINE_EDIT_IN_PROGRESS",
 ];
 const SHELL_SETTLE_TIMEOUT_MS = 200;
 const LOGIN_TIMEOUT_MS = 20_000;
@@ -119,6 +112,7 @@ export class StudioSession {
 
       const page = context.pages()[0] ?? (await context.newPage());
       page.setDefaultTimeout(options.timeoutMs);
+      page.setDefaultNavigationTimeout(options.timeoutMs);
       return new StudioSession(context, page, options, false);
     } catch (error) {
       const attachFallbackUrl = await resolveChromiumAttachUrl(options, true);
@@ -227,6 +221,7 @@ async function openAttachedChromiumSession(
 
   const page = await context.newPage();
   page.setDefaultTimeout(options.timeoutMs);
+  page.setDefaultNavigationTimeout(options.timeoutMs);
   return new StudioSession(context, page, { ...options, browserConnectUrl: connectUrl }, true, browser);
 }
 
@@ -353,7 +348,7 @@ async function openDirectEditor(
   if (await detectSignInRequired(page)) {
     return "sign_in_required";
   }
-  if (await detectStudioProcessingState(page)) {
+  if (await confirmStudioProcessingState(page)) {
     return "ready";
   }
   const ready = await isEditorInteractive(page, Math.min(options.timeoutMs, DIRECT_EDITOR_READY_TIMEOUT_MS));
@@ -366,12 +361,12 @@ async function ensureStudioShell(page: Page): Promise<void> {
 }
 
 async function gotoStudioPage(page: Page, url: string, options: StudioRunOptions): Promise<void> {
-  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: options.timeoutMs });
   await waitForInteractiveLoginIfNeeded(page, options);
   await passUnsupportedBrowserGateIfPresent(page);
 
   if (!isStudioUrl(page.url()) && !(await detectSignInRequired(page))) {
-    await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: options.timeoutMs });
     await waitForInteractiveLoginIfNeeded(page, options);
     await passUnsupportedBrowserGateIfPresent(page);
   }
@@ -451,14 +446,14 @@ async function handleEditorPage(
   if (await detectSignInRequired(page)) {
     return await buildSignInRequiredResult(page, videoId, options, diagnostics);
   }
-  if (await detectStudioProcessingState(page)) {
+  if (await confirmStudioProcessingState(page)) {
     logStage(videoId, "processing_detected_before_edit");
     return buildProcessingResult(studioPath, badgeState, diagnostics);
   }
 
   logStage(videoId, "ensuring_editor_ready");
   if (!(await ensureEditorReady(page))) {
-    if (await detectStudioProcessingState(page)) {
+    if (await confirmStudioProcessingState(page)) {
       logStage(videoId, "processing_detected_while_loading_editor");
       return buildProcessingResult(studioPath, badgeState, diagnostics);
     }
@@ -470,7 +465,7 @@ async function handleEditorPage(
     logStage(videoId, "opening_editor_link");
     await clickWithFallback(editorLink, videoId, "editor_link");
     if (!(await ensureEditorReady(page))) {
-      if (await detectStudioProcessingState(page)) {
+      if (await confirmStudioProcessingState(page)) {
         logStage(videoId, "processing_detected_after_editor_link");
         return buildProcessingResult(studioPath, badgeState, diagnostics);
       }
@@ -481,7 +476,7 @@ async function handleEditorPage(
 
   await dismissWarmWelcomeIfPresent(page, videoId);
 
-  if (await detectStudioProcessingState(page)) {
+  if (await confirmStudioProcessingState(page)) {
     logStage(videoId, "processing_detected_after_welcome");
     return buildProcessingResult(studioPath, badgeState, diagnostics);
   }
@@ -624,7 +619,7 @@ async function evaluateCurrentEditorPage(
     return await buildSignInRequiredResult(page, videoId, options, diagnostics);
   }
 
-  if (await detectStudioProcessingState(page)) {
+  if (await confirmStudioProcessingState(page)) {
     return buildProcessingResult(studioPath, "unknown", diagnostics);
   }
 
@@ -939,13 +934,9 @@ async function findConfirmDialogApplyButton(dialog: Locator): Promise<Locator | 
 }
 
 async function waitForProcessingConfirmation(page: Page, timeoutMs: number): Promise<boolean> {
-  if (await detectStudioProcessingState(page)) {
-    return true;
-  }
-
-  return await page
+  const sawProcessingSignal = await page
     .evaluate(
-      async ({ timeoutMs, selectors, inlineTokens }) => {
+      async ({ timeoutMs, selectors }) => {
         const root = document.documentElement;
         if (!root) {
           return false;
@@ -969,13 +960,7 @@ async function waitForProcessingConfirmation(page: Page, timeoutMs: number): Pro
             }
           }
 
-          const processingToast = document.querySelector("#processing-toast #message-container");
-          if (processingToast?.textContent?.trim()) {
-            return true;
-          }
-
-          const serialized = root.innerHTML;
-          return inlineTokens.some((token) => serialized.includes(token));
+          return false;
         };
 
         if (hasProcessingSignal()) {
@@ -1006,15 +991,28 @@ async function waitForProcessingConfirmation(page: Page, timeoutMs: number): Pro
       },
       {
         timeoutMs,
-        selectors: POST_SAVE_PROCESSING_SIGNAL_SELECTORS,
-        inlineTokens: INLINE_EDIT_SIGNAL_TOKENS,
+        selectors: STUDIO_PROCESSING_SIGNAL_SELECTORS,
       },
     )
     .catch(() => false);
+
+  if (!sawProcessingSignal) {
+    return false;
+  }
+
+  try {
+    await page.waitForTimeout(Math.min(timeoutMs, POST_SAVE_RELOAD_INTERVAL_MS));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await ensureStudioShell(page);
+  } catch {
+    return false;
+  }
+
+  return await confirmStudioProcessingState(page);
 }
 
 async function detectStudioProcessingState(page: Page): Promise<boolean> {
-  const structuralSignals = POST_SAVE_PROCESSING_SIGNAL_SELECTORS.map((selector) =>
+  const structuralSignals = STUDIO_PROCESSING_SIGNAL_SELECTORS.map((selector) =>
     page.locator(selector).first(),
   );
 
@@ -1026,20 +1024,15 @@ async function detectStudioProcessingState(page: Page): Promise<boolean> {
       return true;
     }
   }
-
-  if (await hasProcessingToastMessage(page)) {
-    return true;
-  }
-
-  const html = await page.content().catch(() => "");
-  return hasInlineEditProcessingSignal(html);
+  return false;
 }
 
-async function hasProcessingToastMessage(page: Page): Promise<boolean> {
-  return await page
-    .locator("#processing-toast #message-container")
-    .evaluate((element) => element.textContent?.trim().length !== 0)
-    .catch(() => false);
+async function confirmStudioProcessingState(page: Page): Promise<boolean> {
+  if (!(await detectStudioProcessingState(page))) {
+    return false;
+  }
+  await page.waitForTimeout(POST_SAVE_RELOAD_INTERVAL_MS);
+  return await detectStudioProcessingState(page);
 }
 
 function buildProcessingResult(
@@ -1248,10 +1241,6 @@ async function countVisibleSelectors(page: Page, selectors: string[]): Promise<n
   return total;
 }
 
-export function hasInlineEditProcessingSignal(serialized: string): boolean {
-  return INLINE_EDIT_SIGNAL_TOKENS.some((token) => serialized.includes(token));
-}
-
 async function maybeCaptureDiagnostics(
   page: Page,
   videoId: string,
@@ -1287,6 +1276,7 @@ async function captureDiagnostics(
     processingAppCount: await page.locator("ytve-app[is-processing]").count().catch(() => 0),
     editingProgressCount: await page.locator("ytve-editing-progress").count().catch(() => 0),
     processingHoverCount: await page.locator("ytcp-video-upload-progress-hover[progress-type='PROCESSING']").count().catch(() => 0),
+    controlBarProgressCount: await page.locator("ytve-control-bar tp-yt-paper-progress:not([hidden])").count().catch(() => 0),
   };
 
   await fs.writeFile(htmlPath, await page.content(), "utf8");

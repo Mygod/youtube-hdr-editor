@@ -45,6 +45,20 @@ export async function runBatch(config: RunConfig): Promise<{
           `Video ${config.videoIds[0]} does not have a finished submission hold to retry.`,
         );
       }
+      const identityHold = db.getIdentityVerificationHold();
+      if (identityHold && retryHold.videoId !== identityHold.videoId) {
+        throw new Error(
+          `Account identity verification is held by video ${identityHold.videoId}; recover that hold before retrying ${retryHold.videoId}.`,
+        );
+      }
+      if (
+        retryHold.reason === "identity_verification_required" &&
+        (config.browserName !== "chromium" || !config.browserConnectUrl)
+      ) {
+        throw new Error(
+          "Identity-verification retries require attaching to a visible, user-launched Google Chrome. Start Chrome with --remote-debugging-port=9222, the configured --user-data-dir, --password-store=basic, and --use-mock-keychain; then pass --browser-connect-url http://127.0.0.1:9222.",
+        );
+      }
     }
 
     const startedAt = new Date().toISOString();
@@ -61,6 +75,7 @@ export async function runBatch(config: RunConfig): Promise<{
       const videoStartedAt = new Date().toISOString();
       const publicResult = await runPublicCheck(videoId);
       const existingHold = db.getSubmissionHold(videoId);
+      const submissionBlock = existingHold ?? db.getIdentityVerificationHold();
 
       let result: VideoResult;
       if (publicResult.status === "hdr_present") {
@@ -88,6 +103,7 @@ export async function runBatch(config: RunConfig): Promise<{
           headless: config.headless,
           timeoutMs: config.timeoutMs,
           diagnosticsDir: config.diagnosticsDir,
+          requireUserLaunchedBrowser: retryHold?.reason === "identity_verification_required",
         });
         let acquiredSubmissionHold = false;
         let submissionStartedByRun = false;
@@ -104,10 +120,11 @@ export async function runBatch(config: RunConfig): Promise<{
               return submissionStartedByRun;
             },
           };
-        } else if (existingHold) {
+        } else if (submissionBlock) {
           policy = {
             mode: "observe_only",
-            holdReason: existingHold.reason,
+            holdReason: submissionBlock.reason,
+            heldVideoId: submissionBlock.videoId,
           };
         } else {
           policy = {

@@ -92,12 +92,14 @@ test("Persistence acquires, updates, preserves, and clears submission holds", as
     updatedAt: "2026-08-14T00:01:00.000Z",
     sourceRunId: 10,
   });
+  assert.deepEqual(db.getIdentityVerificationHold(), db.getSubmissionHold("abc123"));
 
   db.close();
   db = await Persistence.open(dbPath);
   assert.equal(db.getSubmissionHolds().length, 1);
   assert.equal(db.clearSubmissionHoldOwnedByRun("abc123", 10), true);
   assert.equal(db.getSubmissionHold("abc123"), null);
+  assert.equal(db.getIdentityVerificationHold(), null);
   db.close();
 });
 

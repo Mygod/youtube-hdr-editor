@@ -20,6 +20,6 @@
     "node": ">=23"
   },
   "dependencies": {
-    "playwright-core": "^1.54.1"
+    "playwright-core": "^1.62.1"
   }
 }

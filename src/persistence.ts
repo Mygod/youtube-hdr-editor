@@ -335,6 +335,19 @@ export class Persistence {
     return row ? mapSubmissionHold(row) : null;
   }
 
+  getIdentityVerificationHold(): SubmissionHold | null {
+    const row = this.#db
+      .prepare(`
+        SELECT video_id, reason, first_held_at, updated_at, source_run_id
+        FROM submission_holds
+        WHERE reason = 'identity_verification_required'
+        ORDER BY first_held_at ASC, video_id ASC
+        LIMIT 1
+      `)
+      .get();
+    return row ? mapSubmissionHold(row) : null;
+  }
+
   getSubmissionHolds(): SubmissionHold[] {
     return this.#db
       .prepare(`

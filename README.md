@@ -64,11 +64,48 @@ video in a visible browser with:
 yarn retry-save -- --video VIDEO_ID --no-headless
 ```
 
-The visible retry waits for interactive YouTube identity verification when required.
+Google rejects account reauthentication in a WebDriver-launched browser. If the hold
+reason is `identity_verification_required`, start normal Google Chrome with the profile
+configured by `profileDir` in one terminal. Pause the recurring timer first if it is
+installed so nothing else can open the profile during recovery:
+
+```bash
+systemctl --user stop youtube-hdr-editor.timer
+```
+
+Then launch the recovery browser:
+
+```bash
+google-chrome --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.config/chromium" \
+  --password-store=basic --use-mock-keychain \
+  --no-first-run --no-default-browser-check
+```
+
+Then attach the one-video retry from another terminal:
+
+```bash
+yarn retry-save -- --video VIDEO_ID --no-headless \
+  --browser-connect-url http://127.0.0.1:9222
+```
+
+The retry verifies that the attached page is from a normal user-launched browser
+(`navigator.webdriver` is false), then waits for interactive YouTube identity
+verification. The password-store flags match Playwright's unattended Chromium defaults
+so the scheduled browser can reuse the refreshed login. Credentials and verification
+steps remain under user control. When the retry finishes, close the dedicated Chrome
+window before restarting the timer so the profile is not left locked:
+
+```bash
+systemctl --user start youtube-hdr-editor.timer
+```
+
 Only one run may use a given database at a time; a concurrent timer or manual run
 fails before opening Studio. If a process is killed, the next run records it as
 interrupted but keeps any submission hold. Automatic runs remain observation-only,
-while the explicit visible retry can safely take ownership of that hold.
+while the explicit visible retry can safely take ownership of that hold. An identity
+verification hold pauses submissions account-wide so the challenge cannot spread to
+other videos.
 
 ## Recurring Every 10 Minutes
 
@@ -102,8 +139,10 @@ sudo loginctl enable-linger "$USER"
 
 `yarn rerun` runs public and Studio checks for the full configured `videoIds` list every
 time. SQLite submission holds prevent it from making another permanent edit after an
-unknown save outcome or identity-verification challenge. A hold is released only after
-Studio reports processing or HDR is detected. `yarn status` lists active holds.
+unknown save outcome or identity-verification challenge. Identity verification is an
+account-wide gate; other videos stay observation-only until that hold is recovered. A
+hold is released only after Studio reports processing or HDR is detected. `yarn status`
+lists active holds.
 
 ## Repo Notes
 

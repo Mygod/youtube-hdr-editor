@@ -48,6 +48,7 @@ export type StudioRunPolicy =
   | {
       mode: "observe_only";
       holdReason: SubmissionHoldReason;
+      heldVideoId: string;
     }
   | {
       mode: "submit";
@@ -75,6 +76,7 @@ export interface StudioRunOptions {
   headless: boolean;
   timeoutMs: number;
   diagnosticsDir?: string;
+  requireUserLaunchedBrowser?: boolean;
 }
 
 export interface StudioResult {

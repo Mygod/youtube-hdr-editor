@@ -14,8 +14,6 @@ import type {
 export const CHROMIUM_IGNORED_DEFAULT_ARGS = [
   "--disable-sync",
 ];
-const CHROMIUM_STUDIO_USER_AGENT =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.101 Safari/537.36";
 const ENABLED_BUTTON_SELECTOR = "button:not([disabled]):not([aria-disabled='true'])";
 const ACTIONABLE_HOST_SELECTOR = "[role='button']:not([aria-disabled='true']):not([disabled])";
 const TRIM_ENTRYPOINT_SELECTORS = [
@@ -122,6 +120,12 @@ export class StudioSession {
       return await openAttachedChromiumSession(attachUrl, options);
     }
 
+    if (options.requireUserLaunchedBrowser) {
+      throw new Error(
+        "Identity verification requires an attached user-launched Chrome browser; launching a WebDriver-controlled browser would be rejected by Google.",
+      );
+    }
+
     if (!options.profileDir) {
       throw new Error(`Studio automation needs a profile directory when launching ${options.browserName}.`);
     }
@@ -136,7 +140,6 @@ export class StudioSession {
       const context = await browserType.launchPersistentContext(options.profileDir, {
         executablePath: options.browserExecutablePath,
         headless: options.headless,
-        userAgent: browserType === chromium ? CHROMIUM_STUDIO_USER_AGENT : undefined,
         viewport: { width: 1440, height: 1000 },
         ignoreDefaultArgs: browserType === chromium ? CHROMIUM_IGNORED_DEFAULT_ARGS : undefined,
       });
@@ -247,7 +250,7 @@ async function openAttachedChromiumSession(
   connectUrl: string,
   options: StudioRunOptions,
 ): Promise<StudioSession> {
-  const browser = await chromium.connectOverCDP(connectUrl);
+  const browser = await chromium.connectOverCDP(connectUrl, { noDefaults: true });
   const context = browser.contexts()[0];
   if (!context) {
     await browser.close().catch(() => {});
@@ -257,6 +260,13 @@ async function openAttachedChromiumSession(
   }
 
   const page = await context.newPage();
+  if (options.requireUserLaunchedBrowser && await page.evaluate(() => navigator.webdriver)) {
+    await page.close().catch(() => {});
+    await browser.close().catch(() => {});
+    throw new Error(
+      "The attached browser reports navigator.webdriver=true. Identity verification requires a normal user-launched Google Chrome session.",
+    );
+  }
   page.setDefaultTimeout(options.timeoutMs);
   page.setDefaultNavigationTimeout(options.timeoutMs);
   return new StudioSession(context, page, { ...options, browserConnectUrl: connectUrl }, true, browser);
@@ -520,13 +530,19 @@ async function handleEditorPage(
   }
 
   if (policy.mode === "observe_only") {
-    logStage(videoId, `submission_suppressed hold=${policy.holdReason}`);
+    logStage(
+      videoId,
+      `submission_suppressed hold=${policy.holdReason} held_video=${policy.heldVideoId}`,
+    );
+    const summary = policy.heldVideoId === videoId
+      ? `A previous submission for this video is held (${policy.holdReason}); no new trim was attempted.`
+      : `Submissions are paused account-wide because video ${policy.heldVideoId} requires identity verification; no new trim was attempted.`;
     return {
       studioPath,
       badgeState,
       editorState: "submission_held",
       finalStatus: "submission_suppressed",
-      summary: `A previous submission is held (${policy.holdReason}); no new trim was attempted.`,
+      summary,
       diagnostics,
     };
   }

@@ -22,6 +22,7 @@ export interface ParsedArgs {
   timeoutMs: number;
   diagnosticsDir?: string;
   latest: boolean;
+  retryUnverified: boolean;
 }
 
 export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuiltInDefaults()): ParsedArgs {
@@ -45,11 +46,13 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
     timeoutMs: defaults.timeoutMs,
     diagnosticsDir: defaults.diagnosticsDir,
     latest: false,
+    retryUnverified: false,
   };
   let executableExplicit = false;
   let profileExplicit = false;
   let connectUrlExplicit = false;
   let videoIdsExplicit = false;
+  let retryVideoExplicit = false;
   let filePathExplicit = false;
 
   for (let index = 0; index < rest.length; index += 1) {
@@ -57,6 +60,18 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
     const next = rest[index + 1];
 
     switch (arg) {
+      case "--video":
+        if (!next) {
+          throw new Error("--video requires a value");
+        }
+        parsed.videoIds = [next.trim()].filter(Boolean);
+        if (parsed.videoIds.length !== 1) {
+          throw new Error("--video requires a non-empty value");
+        }
+        videoIdsExplicit = true;
+        retryVideoExplicit = true;
+        index += 1;
+        break;
       case "--videos":
         if (!next) {
           throw new Error("--videos requires a comma-separated value");
@@ -66,6 +81,7 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
           .map((videoId) => videoId.trim())
           .filter(Boolean);
         videoIdsExplicit = true;
+        retryVideoExplicit = false;
         index += 1;
         break;
       case "--file":
@@ -74,6 +90,7 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
         }
         parsed.filePath = next;
         filePathExplicit = true;
+        retryVideoExplicit = false;
         index += 1;
         break;
       case "--channel":
@@ -192,6 +209,9 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
       case "--no-diagnostics":
         parsed.diagnosticsDir = undefined;
         break;
+      case "--retry-unverified":
+        parsed.retryUnverified = true;
+        break;
       case "--latest":
         parsed.latest = true;
         break;
@@ -207,8 +227,23 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
     parsed.browserConnectUrl = undefined;
   }
 
+  if (parsed.retryUnverified) {
+    if (command !== "run") {
+      throw new Error("--retry-unverified is only valid with the run command.");
+    }
+    if (parsed.rerun) {
+      throw new Error("--retry-unverified cannot be combined with --rerun.");
+    }
+    if (!retryVideoExplicit || filePathExplicit || parsed.videoIds.length !== 1) {
+      throw new Error("--retry-unverified requires exactly one explicit --video.");
+    }
+    if (parsed.headless) {
+      throw new Error("--retry-unverified requires --no-headless so the submission can be observed.");
+    }
+  }
+
   if (parsed.rerun && (videoIdsExplicit || filePathExplicit)) {
-    throw new Error("--rerun cannot be combined with --videos or --file.");
+    throw new Error("--rerun cannot be combined with --video, --videos, or --file.");
   }
 
   if (command === "run" && parsed.videoIds.length === 0 && !parsed.filePath) {
@@ -223,6 +258,7 @@ export function parseArgs(argv: string[], defaults: RuntimeDefaults = buildBuilt
 export function helpText(): string {
   return [
     "Usage:",
+    "  youtube-hdr run --video <id> [options]",
     "  youtube-hdr run --videos <id,id,...> [options]",
     "  youtube-hdr run --file <videos.txt> [options]",
     "  youtube-hdr status [--latest] [--db <path>]",
@@ -230,6 +266,7 @@ export function helpText(): string {
     "Options:",
     "  --config <path>        Root config file (default: ./config.json)",
     "  --rerun               Run config-backed default video IDs",
+    "  --retry-unverified     Manually retry one held --video in a visible browser",
     "  --channel <id>         Optional YouTube channel id override",
     "  --browser <name>       Browser engine: chromium or firefox",
     "  --browser-executable <path>  Browser executable override",

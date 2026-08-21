@@ -4,7 +4,12 @@ import path from "node:path";
 import { chromium, firefox } from "playwright-core";
 import type { Browser, BrowserContext, BrowserType, Locator, Page } from "playwright-core";
 import { ensureDir, sanitizeFileComponent, timestampLabel } from "./fs-utils.ts";
-import type { BadgeState, StudioResult, StudioRunOptions } from "./types.ts";
+import type {
+  BadgeState,
+  StudioResult,
+  StudioRunOptions,
+  StudioRunPolicy,
+} from "./types.ts";
 
 export const CHROMIUM_IGNORED_DEFAULT_ARGS = [
   "--disable-sync",
@@ -41,6 +46,14 @@ export const STUDIO_PROCESSING_SIGNAL_SELECTORS = [
   "ytcp-video-upload-progress-hover[progress-type='PROCESSING']",
   "ytve-control-bar tp-yt-paper-progress:not([hidden])",
 ];
+export const STUDIO_SAVE_DIALOG_SELECTOR =
+  "ytve-save-dialog tp-yt-paper-dialog:not([aria-hidden='true'])";
+export const STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR =
+  "ytcp-auth-confirmation-dialog tp-yt-paper-dialog:not([aria-hidden='true'])";
+export const STUDIO_CLEAN_EDITOR_RESET_SELECTOR =
+  "ytve-app.ready[active-plugin-id='ENTRYPOINT']:not([is-processing]) #entrypoint-trim-row";
+export const STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR =
+  "ytcp-permanent-operational-error-manager tp-yt-paper-dialog:not([aria-hidden='true'])";
 const SHELL_SETTLE_TIMEOUT_MS = 200;
 const LOGIN_TIMEOUT_MS = 20_000;
 const SIGN_IN_PROMPT_TIMEOUT_MS = 500;
@@ -49,16 +62,34 @@ const EDITOR_READY_TIMEOUT_MS = 5_000;
 const CONTROL_DISCOVERY_TIMEOUT_MS = 4_000;
 const SAVE_ENABLE_TIMEOUT_MS = 7_500;
 const CONFIRM_DIALOG_VISIBLE_TIMEOUT_MS = 2_500;
-const CONFIRM_DIALOG_HIDDEN_TIMEOUT_MS = 4_000;
 const CONFIRM_DIALOG_APPLY_ENABLE_TIMEOUT_MS = 4_000;
 const POST_SAVE_CONFIRMATION_TIMEOUT_MS = 20_000;
-const POST_SAVE_RELOAD_INTERVAL_MS = 5_000;
+export const POST_SAVE_PROCESSING_STABILITY_MS = 5_000;
+const POST_SAVE_RESET_STABILITY_MS = 750;
+const PROCESSING_CONFIRMATION_STABILITY_MS = POST_SAVE_PROCESSING_STABILITY_MS;
+const INTERACTIVE_IDENTITY_VERIFICATION_TIMEOUT_MS = 5 * 60_000;
+const IDENTITY_POPUP_DISCOVERY_TIMEOUT_MS = 500;
 const EDITOR_POLL_INTERVAL_MS = 250;
 const SAVE_POLL_INTERVAL_MS = 200;
 const CONTROL_POLL_INTERVAL_MS = 150;
 const PROCESSING_POLL_INTERVAL_MS = 500;
 
 type DirectEditorState = "ready" | "not_ready" | "sign_in_required";
+type SaveConfirmationOutcome = "post_save_observation_required" | "confirmation_failed";
+
+export interface PostSaveSignals {
+  identityVerificationRequired: boolean;
+  processing: boolean;
+  operationalError: boolean;
+  cleanEditorReset: boolean;
+}
+
+export type PostSaveOutcome =
+  | "processing"
+  | "identity_verification_required"
+  | "operational_error"
+  | "editor_reset"
+  | "outcome_unknown";
 
 export class StudioSession {
   readonly #browser?: Browser;
@@ -132,7 +163,10 @@ export class StudioSession {
     await this.#context.close();
   }
 
-  async run(videoId: string): Promise<StudioResult> {
+  async run(
+    videoId: string,
+    policy: StudioRunPolicy,
+  ): Promise<StudioResult> {
     const diagnostics: string[] = [];
     const directEditorUrl = buildStudioEditorUrl(videoId);
     const page = this.#page;
@@ -154,6 +188,7 @@ export class StudioSession {
           this.#options,
           diagnostics,
           "direct_editor",
+          policy,
         );
         if (directResult) {
           return directResult;
@@ -165,6 +200,7 @@ export class StudioSession {
         this.#options,
         diagnostics,
         "direct_editor",
+        policy,
       );
     } catch (error) {
       if (this.#options.diagnosticsDir) {
@@ -185,10 +221,11 @@ export class StudioSession {
 export async function runStudioFallback(
   videoId: string,
   options: StudioRunOptions,
+  policy: StudioRunPolicy,
 ): Promise<StudioResult> {
   const session = await StudioSession.open(options);
   try {
-    return await session.run(videoId);
+    return await session.run(videoId, policy);
   } finally {
     await session.close();
   }
@@ -440,6 +477,7 @@ async function handleEditorPage(
   options: StudioRunOptions,
   diagnostics: string[],
   studioPath: "direct_editor",
+  policy: StudioRunPolicy,
   badgeState: BadgeState = "unknown",
 ): Promise<StudioResult | null> {
   logStage(videoId, "entered_editor_page");
@@ -479,6 +517,18 @@ async function handleEditorPage(
   if (await confirmStudioProcessingState(page)) {
     logStage(videoId, "processing_detected_after_welcome");
     return buildProcessingResult(studioPath, badgeState, diagnostics);
+  }
+
+  if (policy.mode === "observe_only") {
+    logStage(videoId, `submission_suppressed hold=${policy.holdReason}`);
+    return {
+      studioPath,
+      badgeState,
+      editorState: "submission_held",
+      finalStatus: "submission_suppressed",
+      summary: `A previous submission is held (${policy.holdReason}); no new trim was attempted.`,
+      diagnostics,
+    };
   }
 
   logStage(videoId, "finding_trim_entry");
@@ -573,14 +623,48 @@ async function handleEditorPage(
     };
   }
 
+  if (!policy.beginSubmission()) {
+    logStage(videoId, "submission_suppressed hold_acquisition_failed");
+    return {
+      studioPath,
+      badgeState,
+      editorState: "submission_held",
+      finalStatus: "submission_suppressed",
+      summary: "Another run acquired the submission hold before Save; no save was attempted.",
+      diagnostics,
+    };
+  }
+
   const saveButton = locateSaveButton(page);
   logStage(videoId, "clicking_save");
-  await clickWithFallback(saveButton, videoId, "save");
+  await saveButton.scrollIntoViewIfNeeded().catch(() => {});
+  try {
+    await saveButton.click({ timeout: 3_000 });
+  } catch {
+    logStage(videoId, "save_click_outcome_unknown");
+  }
   logStage(videoId, "acknowledging_confirm_dialog");
-  await acknowledgeAndConfirm(page, videoId);
+  const confirmation = await acknowledgeAndConfirm(page, videoId);
+  if (confirmation === "confirmation_failed") {
+    return await buildConfirmationFailedResult(page, videoId, options, diagnostics);
+  }
 
-  logStage(videoId, "waiting_for_processing_confirmation");
-  if (await waitForProcessingConfirmation(page, Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS))) {
+  logStage(videoId, "waiting_for_post_save_outcome");
+  let postSaveOutcome = await waitForPostSaveOutcome(
+    page,
+    Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS),
+  );
+  if (
+    postSaveOutcome === "identity_verification_required" &&
+    !options.headless &&
+    await waitForInteractiveIdentityVerification(page, videoId, options)
+  ) {
+    postSaveOutcome = await waitForPostSaveOutcome(
+      page,
+      Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS),
+    );
+  }
+  if (postSaveOutcome === "processing") {
     logStage(videoId, "processing_confirmed_after_save");
     return {
       studioPath,
@@ -591,17 +675,27 @@ async function handleEditorPage(
       diagnostics,
     };
   }
+  if (postSaveOutcome === "identity_verification_required") {
+    return await buildIdentityVerificationRequiredResult(page, videoId, options, diagnostics);
+  }
 
-  logStage(videoId, "processing_not_confirmed_after_save");
-  diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "unverified-save")));
-  return {
-    studioPath,
-    badgeState,
-    editorState: "save_submitted_unverified",
-    finalStatus: "save_submitted_unverified",
-    summary: "Save was submitted, but processing could not be confirmed.",
+  logStage(videoId, `post_save_outcome_unknown state=${postSaveOutcome}`);
+  return await buildSubmissionOutcomeUnknownResult(
+    page,
+    videoId,
+    options,
     diagnostics,
-  };
+    postSaveOutcome === "editor_reset" ?
+      "post-save-editor-reset" :
+      postSaveOutcome === "operational_error" ?
+        "post-save-operational-error" :
+        "post-save-outcome-unknown",
+    postSaveOutcome === "editor_reset" ?
+      "Studio returned to a clean editor without a durable processing signal; automatic retries are held." :
+      postSaveOutcome === "operational_error" ?
+        "Studio reported an operational error after the save attempt; the outcome is unknown and automatic retries are held." :
+        "Save was attempted, but Studio did not expose a definitive outcome; automatic retries are held.",
+  );
 }
 
 function locateEditorLink(page: Page): Locator {
@@ -614,6 +708,7 @@ async function evaluateCurrentEditorPage(
   options: StudioRunOptions,
   diagnostics: string[],
   studioPath: "direct_editor",
+  policy: StudioRunPolicy,
 ): Promise<StudioResult> {
   if (await detectSignInRequired(page)) {
     return await buildSignInRequiredResult(page, videoId, options, diagnostics);
@@ -629,6 +724,7 @@ async function evaluateCurrentEditorPage(
     options,
     diagnostics,
     studioPath,
+    policy,
     "unknown",
   );
   if (detailsResult) {
@@ -798,23 +894,31 @@ async function waitForSaveEnabled(page: Page, timeoutMs: number): Promise<boolea
     .catch(() => false);
 }
 
-async function acknowledgeAndConfirm(page: Page, videoId: string): Promise<void> {
+async function acknowledgeAndConfirm(
+  page: Page,
+  videoId: string,
+): Promise<SaveConfirmationOutcome> {
   logStage(videoId, "waiting_for_confirm_dialog");
-  const dialog = page.locator("tp-yt-paper-dialog:not([aria-hidden='true'])").last();
+  const dialog = page.locator(STUDIO_SAVE_DIALOG_SELECTOR).first();
   const dialogVisible = await dialog
     .waitFor({ state: "visible", timeout: CONFIRM_DIALOG_VISIBLE_TIMEOUT_MS })
     .then(() => true)
     .catch(() => false);
   if (!dialogVisible) {
     logStage(videoId, "confirm_dialog_not_present");
-    return;
+    return "post_save_observation_required";
   }
 
   logStage(videoId, "confirm_dialog_visible");
   const checkbox = await findConfirmDialogCheckbox(dialog);
   if (checkbox && !(await isConfirmDialogCheckboxChecked(checkbox))) {
     logStage(videoId, "clicking_confirm_dialog_checkbox");
-    await clickDialogControl(checkbox, videoId, "confirm_dialog_checkbox");
+    try {
+      await clickDialogControl(checkbox, videoId, "confirm_dialog_checkbox");
+    } catch {
+      logStage(videoId, "confirm_dialog_checkbox_click_failed");
+      return "confirmation_failed";
+    }
   }
 
   const confirmButtonEnabled = await waitForConfirmDialogApplyEnabled(
@@ -823,19 +927,132 @@ async function acknowledgeAndConfirm(page: Page, videoId: string): Promise<void>
   );
   if (!confirmButtonEnabled) {
     logStage(videoId, "confirm_dialog_button_not_enabled");
-    return;
+    return "confirmation_failed";
   }
 
   const confirmButton = await findConfirmDialogApplyButton(dialog);
   if (!confirmButton) {
     logStage(videoId, "confirm_dialog_button_missing");
-    return;
+    return "confirmation_failed";
   }
 
   logStage(videoId, "clicking_confirm_dialog_button");
-  await clickDialogControl(confirmButton, videoId, "confirm_dialog_button");
-  await dialog.waitFor({ state: "hidden", timeout: CONFIRM_DIALOG_HIDDEN_TIMEOUT_MS }).catch(() => {});
-  logStage(videoId, "confirm_dialog_handled");
+  await confirmButton.scrollIntoViewIfNeeded().catch(() => {});
+  try {
+    await confirmButton.click({ timeout: 3_000 });
+  } catch {
+    logStage(videoId, "confirm_dialog_button_click_outcome_unknown");
+  }
+
+  logStage(videoId, "confirm_dialog_apply_attempted");
+  return "post_save_observation_required";
+}
+
+async function waitForInteractiveIdentityVerification(
+  page: Page,
+  videoId: string,
+  options: StudioRunOptions,
+): Promise<boolean> {
+  logStage(videoId, "waiting_for_interactive_identity_verification");
+  const timeoutMs = Math.max(options.timeoutMs, INTERACTIVE_IDENTITY_VERIFICATION_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  const context = page.context();
+  const challengePages = new Set<Page>();
+  const trackChallengePage = (candidate: Page) => challengePages.add(candidate);
+  context.on("page", trackChallengePage);
+
+  try {
+    const dialogClosed = await page
+      .locator(STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR)
+      .first()
+      .waitFor({ state: "hidden", timeout: timeoutMs })
+      .then(() => true)
+      .catch(() => false);
+    if (!dialogClosed) {
+      logStage(videoId, "interactive_identity_verification_timed_out");
+      return false;
+    }
+
+    if (!isStudioUrl(page.url())) {
+      await page
+        .waitForURL((url) => isStudioUrl(url.toString()), {
+          timeout: Math.max(deadline - Date.now(), 1),
+        })
+        .catch(() => {});
+    }
+
+    if (challengePages.size === 0) {
+      await context
+        .waitForEvent("page", {
+          timeout: Math.min(
+            Math.max(deadline - Date.now(), 1),
+            IDENTITY_POPUP_DISCOVERY_TIMEOUT_MS,
+          ),
+        })
+        .catch(() => null);
+    }
+
+    const challengePagesCompleted = await Promise.all(
+      [...challengePages].map(async (candidate) => {
+        if (candidate.isClosed()) {
+          return true;
+        }
+
+        if (candidate.url() === "about:blank") {
+          const opened = await Promise.race([
+            candidate.waitForEvent("close", {
+              timeout: Math.max(deadline - Date.now(), 1),
+            }).then(() => "closed" as const),
+            candidate.waitForURL((url) => url.toString() !== "about:blank", {
+              timeout: Math.max(deadline - Date.now(), 1),
+            }).then(() => "navigated" as const),
+          ]).catch(() => "timeout" as const);
+          if (opened === "closed") {
+            return true;
+          }
+          if (opened === "timeout") {
+            return false;
+          }
+        }
+
+        if (
+          !isSignInRequiredUrl(candidate.url()) &&
+          !/studio\.youtube\.com\/reauth\b/i.test(candidate.url())
+        ) {
+          return true;
+        }
+
+        return await Promise.race([
+          candidate.waitForEvent("close", {
+            timeout: Math.max(deadline - Date.now(), 1),
+          }).then(() => true),
+          candidate.waitForURL(
+            (url) =>
+              !isSignInRequiredUrl(url.toString()) &&
+              !/studio\.youtube\.com\/reauth\b/i.test(url.toString()),
+            { timeout: Math.max(deadline - Date.now(), 1) },
+          ).then(() => true),
+        ]).catch(() => false);
+      }),
+    );
+    const completed =
+      isStudioUrl(page.url()) &&
+      challengePagesCompleted.every(Boolean) &&
+      !(await page
+        .locator(STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false));
+    logStage(
+      videoId,
+      completed ?
+        "interactive_identity_verification_completed" :
+        "interactive_identity_verification_timed_out",
+    );
+    return completed;
+  } finally {
+    context.off("page", trackChallengePage);
+  }
 }
 
 async function findConfirmDialogCheckbox(dialog: Locator): Promise<Locator | null> {
@@ -933,24 +1150,51 @@ async function findConfirmDialogApplyButton(dialog: Locator): Promise<Locator | 
   ]);
 }
 
-async function waitForProcessingConfirmation(page: Page, timeoutMs: number): Promise<boolean> {
-  const sawProcessingSignal = await page
+export function classifyPostSaveSignals(signals: PostSaveSignals): PostSaveOutcome {
+  if (signals.identityVerificationRequired) {
+    return "identity_verification_required";
+  }
+  if (signals.processing) {
+    return "processing";
+  }
+  if (signals.operationalError) {
+    return "operational_error";
+  }
+  if (signals.cleanEditorReset) {
+    return "editor_reset";
+  }
+  return "outcome_unknown";
+}
+
+export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Promise<PostSaveOutcome> {
+  const signals = await page
     .evaluate(
-      async ({ timeoutMs, selectors }) => {
+      async ({
+        timeoutMs,
+        processingStabilityMs,
+        resetStabilityMs,
+        processingSelectors,
+        identitySelector,
+        operationalErrorSelector,
+        cleanEditorResetSelector,
+      }) => {
         const root = document.documentElement;
         if (!root) {
-          return false;
+          return {
+            identityVerificationRequired: false,
+            processing: false,
+            operationalError: false,
+            cleanEditorReset: false,
+          };
         }
 
-        const hasProcessingSignal = (): boolean => {
-          for (const selector of selectors) {
-            const element = document.querySelector(selector);
-            if (!element) {
+        const isVisible = (selector: string): boolean => {
+          for (const element of document.querySelectorAll(selector)) {
+            if (!(element instanceof HTMLElement)) {
               continue;
             }
-            const htmlElement = element as HTMLElement;
-            const style = window.getComputedStyle(htmlElement);
-            const rect = htmlElement.getBoundingClientRect();
+            const style = window.getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
             if (
               style.visibility !== "hidden" &&
               style.display !== "none" &&
@@ -959,56 +1203,136 @@ async function waitForProcessingConfirmation(page: Page, timeoutMs: number): Pro
               return true;
             }
           }
-
           return false;
         };
 
-        if (hasProcessingSignal()) {
-          return true;
-        }
+        const readSignals = (): PostSaveSignals => ({
+          identityVerificationRequired: isVisible(identitySelector),
+          processing: processingSelectors.some(isVisible),
+          operationalError: isVisible(operationalErrorSelector),
+          cleanEditorReset: isVisible(cleanEditorResetSelector),
+        });
 
-        return await new Promise<boolean>((resolve) => {
-          const finish = (value: boolean) => {
+        return await new Promise<PostSaveSignals>((resolve) => {
+          let processingTimer: number | undefined;
+          let resetTimer: number | undefined;
+          let completed = false;
+
+          const finish = (value: PostSaveSignals) => {
+            if (completed) {
+              return;
+            }
+            completed = true;
             observer.disconnect();
-            clearTimeout(timer);
+            clearTimeout(timeoutTimer);
+            if (processingTimer !== undefined) {
+              clearTimeout(processingTimer);
+            }
+            if (resetTimer !== undefined) {
+              clearTimeout(resetTimer);
+            }
             resolve(value);
           };
 
-          const observer = new MutationObserver(() => {
-            if (hasProcessingSignal()) {
-              finish(true);
+          const inspect = () => {
+            const current = readSignals();
+            if (current.identityVerificationRequired) {
+              finish(current);
+              return;
             }
-          });
+
+            if (current.processing) {
+              if (processingTimer === undefined) {
+                processingTimer = window.setTimeout(() => {
+                  processingTimer = undefined;
+                  const stable = readSignals();
+                  if (stable.identityVerificationRequired || stable.processing) {
+                    finish(stable);
+                  } else {
+                    inspect();
+                  }
+                }, processingStabilityMs);
+              }
+              return;
+            }
+            if (processingTimer !== undefined) {
+              clearTimeout(processingTimer);
+              processingTimer = undefined;
+            }
+
+            if (current.operationalError) {
+              finish(current);
+              return;
+            }
+
+            if (current.cleanEditorReset && resetTimer === undefined) {
+              resetTimer = window.setTimeout(() => {
+                resetTimer = undefined;
+                const stable = readSignals();
+                if (stable.identityVerificationRequired || stable.operationalError) {
+                  finish(stable);
+                } else if (stable.processing) {
+                  inspect();
+                } else if (stable.cleanEditorReset) {
+                  finish(stable);
+                } else {
+                  inspect();
+                }
+              }, resetStabilityMs);
+            } else if (!current.cleanEditorReset && resetTimer !== undefined) {
+              clearTimeout(resetTimer);
+              resetTimer = undefined;
+            }
+          };
+
+          const observer = new MutationObserver(inspect);
           observer.observe(root, {
             subtree: true,
             childList: true,
             characterData: true,
             attributes: true,
           });
-
-          const timer = window.setTimeout(() => finish(false), timeoutMs);
+          const timeoutTimer = window.setTimeout(() => {
+            const current = readSignals();
+            finish({
+              ...current,
+              processing: false,
+              cleanEditorReset: false,
+            });
+          }, timeoutMs);
+          inspect();
         });
       },
       {
         timeoutMs,
-        selectors: STUDIO_PROCESSING_SIGNAL_SELECTORS,
+        processingStabilityMs: POST_SAVE_PROCESSING_STABILITY_MS,
+        resetStabilityMs: POST_SAVE_RESET_STABILITY_MS,
+        processingSelectors: STUDIO_PROCESSING_SIGNAL_SELECTORS,
+        identitySelector: STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
+        operationalErrorSelector: STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
+        cleanEditorResetSelector: STUDIO_CLEAN_EDITOR_RESET_SELECTOR,
       },
     )
-    .catch(() => false);
+    .catch(async () => ({
+      identityVerificationRequired: await page
+        .locator(STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false),
+      processing: await confirmStudioProcessingState(page),
+      operationalError: await page
+        .locator(STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false),
+      cleanEditorReset: await page
+        .locator(STUDIO_CLEAN_EDITOR_RESET_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false),
+    }));
 
-  if (!sawProcessingSignal) {
-    return false;
-  }
-
-  try {
-    await page.waitForTimeout(Math.min(timeoutMs, POST_SAVE_RELOAD_INTERVAL_MS));
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await ensureStudioShell(page);
-  } catch {
-    return false;
-  }
-
-  return await confirmStudioProcessingState(page);
+  return classifyPostSaveSignals(signals);
 }
 
 async function detectStudioProcessingState(page: Page): Promise<boolean> {
@@ -1020,7 +1344,7 @@ async function detectStudioProcessingState(page: Page): Promise<boolean> {
     if ((await signal.count()) === 0) {
       continue;
     }
-    if (await signal.isVisible().catch(() => true)) {
+    if (await signal.isVisible().catch(() => false)) {
       return true;
     }
   }
@@ -1031,8 +1355,61 @@ async function confirmStudioProcessingState(page: Page): Promise<boolean> {
   if (!(await detectStudioProcessingState(page))) {
     return false;
   }
-  await page.waitForTimeout(POST_SAVE_RELOAD_INTERVAL_MS);
+  await page.waitForTimeout(PROCESSING_CONFIRMATION_STABILITY_MS);
   return await detectStudioProcessingState(page);
+}
+
+async function buildSubmissionOutcomeUnknownResult(
+  page: Page,
+  videoId: string,
+  options: StudioRunOptions,
+  diagnostics: string[],
+  diagnosticLabel: string,
+  summary: string,
+): Promise<StudioResult> {
+  diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, diagnosticLabel)));
+  return {
+    studioPath: "direct_editor",
+    badgeState: "unknown",
+    editorState: "save_submitted_unverified",
+    finalStatus: "submission_outcome_unknown",
+    summary,
+    diagnostics,
+  };
+}
+
+async function buildIdentityVerificationRequiredResult(
+  page: Page,
+  videoId: string,
+  options: StudioRunOptions,
+  diagnostics: string[],
+): Promise<StudioResult> {
+  diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "identity-verification-required")));
+  return {
+    studioPath: "direct_editor",
+    badgeState: "unknown",
+    editorState: "identity_verification_required",
+    finalStatus: "studio_identity_verification_required",
+    summary: "YouTube requires interactive identity verification; automatic retries are held.",
+    diagnostics,
+  };
+}
+
+async function buildConfirmationFailedResult(
+  page: Page,
+  videoId: string,
+  options: StudioRunOptions,
+  diagnostics: string[],
+): Promise<StudioResult> {
+  diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "save-confirmation-failed")));
+  return {
+    studioPath: "direct_editor",
+    badgeState: "unknown",
+    editorState: "save_confirmation_failed",
+    finalStatus: "studio_confirmation_failed",
+    summary: "Studio did not complete the save confirmation; Apply was not attempted.",
+    diagnostics,
+  };
 }
 
 function buildProcessingResult(
@@ -1277,6 +1654,16 @@ async function captureDiagnostics(
     editingProgressCount: await page.locator("ytve-editing-progress").count().catch(() => 0),
     processingHoverCount: await page.locator("ytcp-video-upload-progress-hover[progress-type='PROCESSING']").count().catch(() => 0),
     controlBarProgressCount: await page.locator("ytve-control-bar tp-yt-paper-progress:not([hidden])").count().catch(() => 0),
+    saveDialogCount: await page.locator(STUDIO_SAVE_DIALOG_SELECTOR).count().catch(() => 0),
+    identityVerificationDialogCount: await page
+      .locator(STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR)
+      .count()
+      .catch(() => 0),
+    cleanEditorResetCount: await page.locator(STUDIO_CLEAN_EDITOR_RESET_SELECTOR).count().catch(() => 0),
+    operationalErrorDialogCount: await page
+      .locator(STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR)
+      .count()
+      .catch(() => 0),
   };
 
   await fs.writeFile(htmlPath, await page.content(), "utf8");

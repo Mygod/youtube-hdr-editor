@@ -5,11 +5,21 @@ export async function renderStatus(dbPath: string, latest: boolean): Promise<str
   const db = await Persistence.open(dbPath);
   try {
     const runs = db.getRuns(latest ? 1 : 10);
-    if (runs.length === 0) {
+    const holds = db.getSubmissionHolds();
+    if (runs.length === 0 && holds.length === 0) {
       return "No runs recorded yet.";
     }
 
     const blocks: string[] = [];
+    if (holds.length > 0) {
+      blocks.push([
+        "Submission holds",
+        ...holds.map(
+          (hold) =>
+            `  ${hold.videoId} reason=${hold.reason} since=${hold.firstHeldAt} updated=${hold.updatedAt} run=${hold.sourceRunId}`,
+        ),
+      ].join("\n"));
+    }
     for (const run of runs) {
       blocks.push(renderRunBlock(run, db.getVideoResults(run.id)));
     }

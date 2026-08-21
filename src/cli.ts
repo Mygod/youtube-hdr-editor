@@ -66,6 +66,7 @@ async function main(): Promise<void> {
       headless: args.headless,
       timeoutMs: args.timeoutMs,
       diagnosticsDir: args.diagnosticsDir,
+      retryUnverified: args.retryUnverified,
     });
 
     console.log(`Run #${runId} completed with ${args.browserName}.`);

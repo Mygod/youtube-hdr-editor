@@ -56,6 +56,20 @@ Inspect the latest recorded run:
 yarn status --latest
 ```
 
+If a save could not be confirmed, later automatic runs keep checking that video but
+will not submit another permanent trim. After inspecting the hold, retry exactly one
+video in a visible browser with:
+
+```bash
+yarn retry-save -- --video VIDEO_ID --no-headless
+```
+
+The visible retry waits for interactive YouTube identity verification when required.
+Only one run may use a given database at a time; a concurrent timer or manual run
+fails before opening Studio. If a process is killed, the next run records it as
+interrupted but keeps any submission hold. Automatic runs remain observation-only,
+while the explicit visible retry can safely take ownership of that hold.
+
 ## Recurring Every 10 Minutes
 
 Install the bundled user-level `systemd` timer:
@@ -86,7 +100,10 @@ sudo loginctl enable-linger "$USER"
 
 ## How `--rerun` Works
 
-`yarn rerun` runs the full configured `videoIds` list every time. It does not inspect previous runs or skip videos based on SQLite status.
+`yarn rerun` runs public and Studio checks for the full configured `videoIds` list every
+time. SQLite submission holds prevent it from making another permanent edit after an
+unknown save outcome or identity-verification challenge. A hold is released only after
+Studio reports processing or HDR is detected. `yarn status` lists active holds.
 
 ## Repo Notes
 

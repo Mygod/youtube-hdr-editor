@@ -11,6 +11,7 @@
   "scripts": {
     "cli": "node --experimental-transform-types src/cli.ts",
     "run-once": "node --experimental-transform-types src/cli.ts run",
+    "retry-save": "node --experimental-transform-types src/cli.ts run --retry-unverified",
     "rerun": "node --experimental-transform-types src/cli.ts run --rerun",
     "status": "node --experimental-transform-types src/cli.ts status",
     "test": "node --experimental-transform-types --test test/*.test.ts"

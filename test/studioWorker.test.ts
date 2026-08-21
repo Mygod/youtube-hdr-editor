@@ -1,11 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { chromium } from "playwright-core";
+import { discoverBrowserExecutable } from "../src/browserPreferences.ts";
 import {
   buildStudioEditorUrl,
   CHROMIUM_IGNORED_DEFAULT_ARGS,
+  classifyPostSaveSignals,
   hasYouTubeSignInPrompt,
   isSignInRequiredUrl,
+  POST_SAVE_PROCESSING_STABILITY_MS,
+  STUDIO_CLEAN_EDITOR_RESET_SELECTOR,
+  STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
+  STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
   STUDIO_PROCESSING_SIGNAL_SELECTORS,
+  STUDIO_SAVE_DIALOG_SELECTOR,
+  waitForPostSaveOutcome,
 } from "../src/studioWorker.ts";
 
 test("uses only structural Studio processing selectors", () => {
@@ -55,4 +64,148 @@ test("keeps unattended Chromium on Playwright's non-interactive keychain default
     CHROMIUM_IGNORED_DEFAULT_ARGS,
     ["--disable-sync"],
   );
+});
+
+test("scopes save and identity dialogs to their owning Studio components", () => {
+  assert.equal(
+    STUDIO_SAVE_DIALOG_SELECTOR,
+    "ytve-save-dialog tp-yt-paper-dialog:not([aria-hidden='true'])",
+  );
+  assert.equal(
+    STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
+    "ytcp-auth-confirmation-dialog tp-yt-paper-dialog:not([aria-hidden='true'])",
+  );
+  assert.equal(
+    STUDIO_CLEAN_EDITOR_RESET_SELECTOR,
+    "ytve-app.ready[active-plugin-id='ENTRYPOINT']:not([is-processing]) #entrypoint-trim-row",
+  );
+  assert.equal(
+    STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
+    "ytcp-permanent-operational-error-manager tp-yt-paper-dialog:not([aria-hidden='true'])",
+  );
+});
+
+test("post-save classification gives identity and processing evidence priority", () => {
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: true,
+    processing: true,
+    operationalError: true,
+    cleanEditorReset: true,
+  }), "identity_verification_required");
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: false,
+    processing: true,
+    operationalError: true,
+    cleanEditorReset: true,
+  }), "processing");
+});
+
+test("post-save classification holds operational errors, reset, and unknown outcomes", () => {
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: false,
+    processing: false,
+    operationalError: true,
+    cleanEditorReset: true,
+  }), "operational_error");
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: false,
+    processing: false,
+    operationalError: false,
+    cleanEditorReset: true,
+  }), "editor_reset");
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: false,
+    processing: false,
+    operationalError: false,
+    cleanEditorReset: false,
+  }), "outcome_unknown");
+});
+
+const chromiumExecutable = discoverBrowserExecutable("chromium");
+
+test("post-save observation rejects transient processing and accepts stable evidence", {
+  skip: chromiumExecutable ? false : "No Chromium executable is available",
+}, async (context) => {
+  const browser = await chromium.launch({
+    executablePath: chromiumExecutable,
+    headless: true,
+    args: ["--no-sandbox"],
+  }).catch((error) => {
+    context.skip(`Chromium cannot launch in this environment: ${String(error)}`);
+    return null;
+  });
+  if (!browser) {
+    return;
+  }
+  const page = await browser.newPage();
+
+  try {
+    await page.setContent('<ytve-app active-plugin-id="TRIM"></ytve-app>');
+    const transientOutcome = waitForPostSaveOutcome(page, 2_000);
+    await page.evaluate(() => {
+      const app = document.querySelector("ytve-app")!;
+      window.setTimeout(() => {
+        const progress = document.createElement("ytve-editing-progress");
+        progress.style.cssText = "display:block;width:100px;height:20px";
+        app.append(progress);
+      }, 20);
+      window.setTimeout(() => app.querySelector("ytve-editing-progress")?.remove(), 120);
+      window.setTimeout(() => {
+        app.classList.add("ready");
+        app.setAttribute("active-plugin-id", "ENTRYPOINT");
+        const trimRow = document.createElement("div");
+        trimRow.id = "entrypoint-trim-row";
+        trimRow.style.cssText = "display:block;width:100px;height:20px";
+        app.append(trimRow);
+      }, 200);
+    });
+    assert.equal(await transientOutcome, "editor_reset");
+
+    await page.setContent('<ytve-app active-plugin-id="TRIM"></ytve-app>');
+    const stableOutcome = waitForPostSaveOutcome(
+      page,
+      POST_SAVE_PROCESSING_STABILITY_MS + 1_000,
+    );
+    await page.evaluate(() => {
+      window.setTimeout(() => {
+        const progress = document.createElement("ytve-editing-progress");
+        progress.style.cssText = "display:block;width:100px;height:20px";
+        document.querySelector("ytve-app")!.append(progress);
+      }, 20);
+    });
+    assert.equal(await stableOutcome, "processing");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("post-save observation detects identity verification over the save dialog", {
+  skip: chromiumExecutable ? false : "No Chromium executable is available",
+}, async (context) => {
+  const browser = await chromium.launch({
+    executablePath: chromiumExecutable,
+    headless: true,
+    args: ["--no-sandbox"],
+  }).catch((error) => {
+    context.skip(`Chromium cannot launch in this environment: ${String(error)}`);
+    return null;
+  });
+  if (!browser) {
+    return;
+  }
+  const page = await browser.newPage();
+
+  try {
+    await page.setContent(`
+      <ytve-save-dialog>
+        <tp-yt-paper-dialog style="display:block;width:100px;height:100px"></tp-yt-paper-dialog>
+      </ytve-save-dialog>
+      <ytcp-auth-confirmation-dialog>
+        <tp-yt-paper-dialog style="display:block;width:100px;height:100px"></tp-yt-paper-dialog>
+      </ytcp-auth-confirmation-dialog>
+    `);
+    assert.equal(await waitForPostSaveOutcome(page, 1_000), "identity_verification_required");
+  } finally {
+    await browser.close();
+  }
 });

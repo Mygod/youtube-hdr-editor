@@ -10,8 +10,11 @@ export type EditorState =
   | "not_entered"
   | "not_available"
   | "save_disabled"
+  | "save_confirmation_failed"
   | "save_submitted"
-  | "save_submitted_unverified";
+  | "save_submitted_unverified"
+  | "identity_verification_required"
+  | "submission_held";
 
 export type FinalStatus =
   | "hdr_present_public"
@@ -20,9 +23,36 @@ export type FinalStatus =
   | "processing_after_save"
   | "one_frame_trim_not_actionable"
   | "save_submitted_unverified"
+  | "submission_outcome_unknown"
+  | "submission_suppressed"
+  | "studio_identity_verification_required"
+  | "studio_confirmation_failed"
   | "studio_sign_in_required"
   | "studio_not_available"
   | "automation_error";
+
+export type SubmissionHoldReason =
+  | "submission_started"
+  | "save_outcome_unknown"
+  | "identity_verification_required";
+
+export interface SubmissionHold {
+  videoId: string;
+  reason: SubmissionHoldReason;
+  firstHeldAt: string;
+  updatedAt: string;
+  sourceRunId: number;
+}
+
+export type StudioRunPolicy =
+  | {
+      mode: "observe_only";
+      holdReason: SubmissionHoldReason;
+    }
+  | {
+      mode: "submit";
+      beginSubmission: () => boolean;
+    };
 
 export interface PublicCheckSignal {
   code: string;
@@ -92,4 +122,5 @@ export interface RunConfig {
   headless: boolean;
   timeoutMs: number;
   diagnosticsDir?: string;
+  retryUnverified: boolean;
 }

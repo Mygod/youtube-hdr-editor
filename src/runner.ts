@@ -2,8 +2,9 @@ import path from "node:path";
 import { ensureDir } from "./fs-utils.ts";
 import { Persistence } from "./persistence.ts";
 import { runPublicCheck } from "./publicCheck.ts";
+import { RunLock } from "./runLock.ts";
 import { StudioSession } from "./studioWorker.ts";
-import type { RunConfig, VideoResult } from "./types.ts";
+import type { RunConfig, StudioRunPolicy, SubmissionHold, VideoResult } from "./types.ts";
 
 export async function runBatch(config: RunConfig): Promise<{
   runId: number;
@@ -17,22 +18,49 @@ export async function runBatch(config: RunConfig): Promise<{
     await ensureDir(config.diagnosticsDir);
   }
 
-  const db = await Persistence.open(config.dbPath);
-  const startedAt = new Date().toISOString();
-  const runId = db.createRun({
-    startedAt,
-    channelId: config.channelId ?? "auto",
-    videoCount: config.videoIds.length,
-    headless: config.headless,
-    requestedVideoIds: config.videoIds,
-  });
-
+  const runLock = await RunLock.acquire(config.dbPath);
+  let db: Persistence;
+  try {
+    db = await Persistence.open(runLock.databasePath);
+  } catch (error) {
+    runLock.release();
+    throw error;
+  }
+  let runId: number | undefined;
+  let retryHold: SubmissionHold | null = null;
   const results: VideoResult[] = [];
   let studioSession: StudioSession | null = null;
   try {
+    db.finishInterruptedRuns(new Date().toISOString());
+    if (config.retryUnverified) {
+      if (config.videoIds.length !== 1) {
+        throw new Error("An unverified submission retry requires exactly one video.");
+      }
+      if (config.headless) {
+        throw new Error("An unverified submission retry requires a visible browser.");
+      }
+      retryHold = db.getSubmissionHold(config.videoIds[0]);
+      if (!retryHold || !db.getRun(retryHold.sourceRunId)?.finishedAt) {
+        throw new Error(
+          `Video ${config.videoIds[0]} does not have a finished submission hold to retry.`,
+        );
+      }
+    }
+
+    const startedAt = new Date().toISOString();
+    runId = db.createRun({
+      startedAt,
+      channelId: config.channelId ?? "auto",
+      videoCount: config.videoIds.length,
+      headless: config.headless,
+      requestedVideoIds: config.videoIds,
+    });
+    const activeRunId = runId;
+
     for (const videoId of config.videoIds) {
       const videoStartedAt = new Date().toISOString();
       const publicResult = await runPublicCheck(videoId);
+      const existingHold = db.getSubmissionHold(videoId);
 
       let result: VideoResult;
       if (publicResult.status === "hdr_present") {
@@ -61,7 +89,43 @@ export async function runBatch(config: RunConfig): Promise<{
           timeoutMs: config.timeoutMs,
           diagnosticsDir: config.diagnosticsDir,
         });
-        const studioResult = await studioSession.run(videoId);
+        let acquiredSubmissionHold = false;
+        let submissionStartedByRun = false;
+        let policy: StudioRunPolicy;
+        if (config.retryUnverified) {
+          policy = {
+            mode: "submit",
+            beginSubmission: () => {
+              submissionStartedByRun = db.tryStartHeldSubmissionRetry({
+                previousHold: retryHold!,
+                startedAt: new Date().toISOString(),
+                runId: activeRunId,
+              });
+              return submissionStartedByRun;
+            },
+          };
+        } else if (existingHold) {
+          policy = {
+            mode: "observe_only",
+            holdReason: existingHold.reason,
+          };
+        } else {
+          policy = {
+            mode: "submit",
+            beginSubmission: () => {
+              const heldAt = new Date().toISOString();
+              acquiredSubmissionHold = db.tryAcquireSubmissionHold({
+                videoId,
+                reason: "submission_started",
+                heldAt,
+                sourceRunId: activeRunId,
+              });
+              submissionStartedByRun = acquiredSubmissionHold;
+              return acquiredSubmissionHold;
+            },
+          };
+        }
+        const studioResult = await studioSession.run(videoId, policy);
         result = {
           videoId,
           publicCheckStatus: publicResult.status,
@@ -76,16 +140,70 @@ export async function runBatch(config: RunConfig): Promise<{
             finishedAt: new Date().toISOString(),
           },
         };
+
+        db.saveVideoResult(activeRunId, result);
+        results.push(result);
+
+        if (
+          result.finalStatus === "processing_pending_edits" ||
+          result.finalStatus === "processing_after_save" ||
+          result.finalStatus === "hdr_present_studio"
+        ) {
+          if (submissionStartedByRun) {
+            db.clearSubmissionHoldOwnedByRun(videoId, activeRunId);
+          } else if (existingHold) {
+            db.clearFinishedSubmissionHoldIfMatches(existingHold);
+          }
+        } else if (result.finalStatus === "studio_identity_verification_required") {
+          db.recordSubmissionHoldOutcome({
+            videoId,
+            reason: "identity_verification_required",
+            heldAt: result.timestamps.finishedAt,
+            sourceRunId: activeRunId,
+          });
+        } else if (result.finalStatus === "submission_outcome_unknown") {
+          db.recordSubmissionHoldOutcome({
+            videoId,
+            reason: "save_outcome_unknown",
+            heldAt: result.timestamps.finishedAt,
+            sourceRunId: activeRunId,
+          });
+        } else if (result.finalStatus === "studio_confirmation_failed") {
+          if (retryHold) {
+            db.restoreSubmissionRetry({
+              previousHold: retryHold,
+              retryRunId: activeRunId,
+            });
+          } else if (acquiredSubmissionHold) {
+            db.clearSubmissionHoldOwnedByRun(videoId, activeRunId);
+          }
+        }
+        continue;
       }
 
-      db.saveVideoResult(runId, result);
+      db.saveVideoResult(activeRunId, result);
       results.push(result);
+      if (existingHold) {
+        db.clearFinishedSubmissionHoldIfMatches(existingHold);
+      }
     }
 
-    return { runId, results };
+    return { runId: activeRunId, results };
   } finally {
-    db.finishRun(runId, new Date().toISOString());
-    await studioSession?.close();
-    db.close();
+    try {
+      if (runId !== undefined) {
+        db.finishRun(runId, new Date().toISOString());
+      }
+    } finally {
+      try {
+        await studioSession?.close();
+      } finally {
+        try {
+          db.close();
+        } finally {
+          runLock.release();
+        }
+      }
+    }
   }
 }

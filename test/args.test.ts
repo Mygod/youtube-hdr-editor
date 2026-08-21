@@ -165,3 +165,40 @@ test("parseArgs supports forcing headful mode over configured headless default",
 
   assert.equal(args.headless, false);
 });
+
+test("parseArgs supports one explicit visible retry of a held submission", () => {
+  const args = parseArgs([
+    "run",
+    "--video",
+    "abc123",
+    "--retry-unverified",
+    "--no-headless",
+  ]);
+
+  assert.deepEqual(args.videoIds, ["abc123"]);
+  assert.equal(args.retryUnverified, true);
+  assert.equal(args.headless, false);
+});
+
+test("parseArgs rejects broad or unattended unverified retries", () => {
+  assert.throws(
+    () => parseArgs(["run", "--videos", "abc123,def456", "--retry-unverified"]),
+    /requires exactly one explicit --video/,
+  );
+  assert.throws(
+    () => parseArgs(["run", "--videos", "abc123", "--retry-unverified", "--no-headless"]),
+    /requires exactly one explicit --video/,
+  );
+  assert.throws(
+    () => parseArgs(["run", "--rerun", "--retry-unverified"]),
+    /cannot be combined with --rerun/,
+  );
+  assert.throws(
+    () => parseArgs(["run", "--video", "abc123", "--retry-unverified", "--headless"]),
+    /requires --no-headless/,
+  );
+  assert.throws(
+    () => parseArgs(["status", "--video", "abc123", "--retry-unverified", "--no-headless"]),
+    /only valid with the run command/,
+  );
+});

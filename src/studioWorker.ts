@@ -52,6 +52,8 @@ export const STUDIO_CLEAN_EDITOR_RESET_SELECTOR =
   "ytve-app.ready[active-plugin-id='ENTRYPOINT']:not([is-processing]) #entrypoint-trim-row";
 export const STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR =
   "ytcp-permanent-operational-error-manager tp-yt-paper-dialog:not([aria-hidden='true'])";
+export const STUDIO_SAVE_REJECTED_BANNER_SELECTOR =
+  "ytcp-top-banner[banner-location='VIDEO_EDITOR'] ytcp-banner.warning.opened";
 const SHELL_SETTLE_TIMEOUT_MS = 200;
 const LOGIN_TIMEOUT_MS = 20_000;
 const SIGN_IN_PROMPT_TIMEOUT_MS = 500;
@@ -78,6 +80,7 @@ type SaveConfirmationOutcome = "post_save_observation_required" | "confirmation_
 export interface PostSaveSignals {
   identityVerificationRequired: boolean;
   processing: boolean;
+  saveRejected: boolean;
   operationalError: boolean;
   cleanEditorReset: boolean;
 }
@@ -85,6 +88,7 @@ export interface PostSaveSignals {
 export type PostSaveOutcome =
   | "processing"
   | "identity_verification_required"
+  | "save_rejected"
   | "operational_error"
   | "editor_reset"
   | "outcome_unknown";
@@ -639,6 +643,52 @@ async function handleEditorPage(
     };
   }
 
+  const staleSaveRejectedBanner = locateSaveRejectedBanner(page);
+  if (await staleSaveRejectedBanner.isVisible().catch(() => false)) {
+    logStage(videoId, "dismissing_previous_save_rejection");
+    const closeButton = staleSaveRejectedBanner
+      .locator("#action-2 button, #action-2 [role='button'], #action-2")
+      .first();
+    try {
+      await clickWithFallback(closeButton, videoId, "previous_save_rejection");
+    } catch {
+      diagnostics.push(...(await maybeCaptureDiagnostics(
+        page,
+        videoId,
+        options,
+        "previous-save-rejection-not-dismissible",
+      )));
+      return {
+        studioPath,
+        badgeState,
+        editorState: "not_available",
+        finalStatus: "studio_not_available",
+        summary: "Studio still displays the previous failed-save banner; no new save was attempted.",
+        diagnostics,
+      };
+    }
+    const dismissed = await staleSaveRejectedBanner
+      .waitFor({ state: "hidden", timeout: 3_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!dismissed) {
+      diagnostics.push(...(await maybeCaptureDiagnostics(
+        page,
+        videoId,
+        options,
+        "previous-save-rejection-still-visible",
+      )));
+      return {
+        studioPath,
+        badgeState,
+        editorState: "not_available",
+        finalStatus: "studio_not_available",
+        summary: "Studio did not clear the previous failed-save banner; no new save was attempted.",
+        diagnostics,
+      };
+    }
+  }
+
   if (!policy.beginSubmission()) {
     logStage(videoId, "submission_suppressed hold_acquisition_failed");
     return {
@@ -693,6 +743,18 @@ async function handleEditorPage(
   }
   if (postSaveOutcome === "identity_verification_required") {
     return await buildIdentityVerificationRequiredResult(page, videoId, options, diagnostics);
+  }
+  if (postSaveOutcome === "save_rejected") {
+    logStage(videoId, "save_rejected_changes_not_saved");
+    diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "save-rejected")));
+    return {
+      studioPath: "direct_editor",
+      badgeState: "unknown",
+      editorState: "save_rejected",
+      finalStatus: "studio_save_rejected",
+      summary: "Studio explicitly reported that the recent changes were not saved; this attempt is safe to retry.",
+      diagnostics,
+    };
   }
 
   logStage(videoId, `post_save_outcome_unknown state=${postSaveOutcome}`);
@@ -1173,6 +1235,9 @@ export function classifyPostSaveSignals(signals: PostSaveSignals): PostSaveOutco
   if (signals.processing) {
     return "processing";
   }
+  if (signals.saveRejected) {
+    return "save_rejected";
+  }
   if (signals.operationalError) {
     return "operational_error";
   }
@@ -1191,6 +1256,7 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
         resetStabilityMs,
         processingSelectors,
         identitySelector,
+        saveRejectedSelector,
         operationalErrorSelector,
         cleanEditorResetSelector,
       }) => {
@@ -1199,6 +1265,7 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
           return {
             identityVerificationRequired: false,
             processing: false,
+            saveRejected: false,
             operationalError: false,
             cleanEditorReset: false,
           };
@@ -1225,6 +1292,7 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
         const readSignals = (): PostSaveSignals => ({
           identityVerificationRequired: isVisible(identitySelector),
           processing: processingSelectors.some(isVisible),
+          saveRejected: isVisible(saveRejectedSelector),
           operationalError: isVisible(operationalErrorSelector),
           cleanEditorReset: isVisible(cleanEditorResetSelector),
         });
@@ -1276,7 +1344,7 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
               processingTimer = undefined;
             }
 
-            if (current.operationalError) {
+            if (current.saveRejected || current.operationalError) {
               finish(current);
               return;
             }
@@ -1285,7 +1353,11 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
               resetTimer = window.setTimeout(() => {
                 resetTimer = undefined;
                 const stable = readSignals();
-                if (stable.identityVerificationRequired || stable.operationalError) {
+                if (
+                  stable.identityVerificationRequired ||
+                  stable.saveRejected ||
+                  stable.operationalError
+                ) {
                   finish(stable);
                 } else if (stable.processing) {
                   inspect();
@@ -1325,6 +1397,7 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
         resetStabilityMs: POST_SAVE_RESET_STABILITY_MS,
         processingSelectors: STUDIO_PROCESSING_SIGNAL_SELECTORS,
         identitySelector: STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
+        saveRejectedSelector: STUDIO_SAVE_REJECTED_BANNER_SELECTOR,
         operationalErrorSelector: STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
         cleanEditorResetSelector: STUDIO_CLEAN_EDITOR_RESET_SELECTOR,
       },
@@ -1336,6 +1409,9 @@ export async function waitForPostSaveOutcome(page: Page, timeoutMs: number): Pro
         .isVisible()
         .catch(() => false),
       processing: await confirmStudioProcessingState(page),
+      saveRejected: await locateSaveRejectedBanner(page)
+        .isVisible()
+        .catch(() => false),
       operationalError: await page
         .locator(STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR)
         .first()
@@ -1472,6 +1548,10 @@ function locateSaveButton(page: Page): Locator {
   return page
     .locator("#save-button button, #save-button")
     .first();
+}
+
+function locateSaveRejectedBanner(page: Page): Locator {
+  return page.locator(STUDIO_SAVE_REJECTED_BANNER_SELECTOR).first();
 }
 
 async function dismissWarmWelcomeIfPresent(page: Page, videoId?: string): Promise<void> {
@@ -1680,6 +1760,7 @@ async function captureDiagnostics(
       .locator(STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR)
       .count()
       .catch(() => 0),
+    saveRejectedBannerCount: await locateSaveRejectedBanner(page).count().catch(() => 0),
   };
 
   await fs.writeFile(htmlPath, await page.content(), "utf8");

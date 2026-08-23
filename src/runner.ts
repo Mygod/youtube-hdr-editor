@@ -185,6 +185,10 @@ export async function runBatch(config: RunConfig): Promise<{
             heldAt: result.timestamps.finishedAt,
             sourceRunId: activeRunId,
           });
+        } else if (result.finalStatus === "studio_save_rejected") {
+          if (submissionStartedByRun) {
+            db.clearSubmissionHoldOwnedByRun(videoId, activeRunId);
+          }
         } else if (result.finalStatus === "studio_confirmation_failed") {
           if (retryHold) {
             db.restoreSubmissionRetry({

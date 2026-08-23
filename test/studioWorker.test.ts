@@ -14,6 +14,7 @@ import {
   STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
   STUDIO_PROCESSING_SIGNAL_SELECTORS,
   STUDIO_SAVE_DIALOG_SELECTOR,
+  STUDIO_SAVE_REJECTED_BANNER_SELECTOR,
   waitForPostSaveOutcome,
 } from "../src/studioWorker.ts";
 
@@ -83,18 +84,24 @@ test("scopes save and identity dialogs to their owning Studio components", () =>
     STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR,
     "ytcp-permanent-operational-error-manager tp-yt-paper-dialog:not([aria-hidden='true'])",
   );
+  assert.equal(
+    STUDIO_SAVE_REJECTED_BANNER_SELECTOR,
+    "ytcp-top-banner[banner-location='VIDEO_EDITOR'] ytcp-banner.warning.opened",
+  );
 });
 
 test("post-save classification gives identity and processing evidence priority", () => {
   assert.equal(classifyPostSaveSignals({
     identityVerificationRequired: true,
     processing: true,
+    saveRejected: true,
     operationalError: true,
     cleanEditorReset: true,
   }), "identity_verification_required");
   assert.equal(classifyPostSaveSignals({
     identityVerificationRequired: false,
     processing: true,
+    saveRejected: true,
     operationalError: true,
     cleanEditorReset: true,
   }), "processing");
@@ -104,18 +111,28 @@ test("post-save classification holds operational errors, reset, and unknown outc
   assert.equal(classifyPostSaveSignals({
     identityVerificationRequired: false,
     processing: false,
+    saveRejected: true,
+    operationalError: false,
+    cleanEditorReset: false,
+  }), "save_rejected");
+  assert.equal(classifyPostSaveSignals({
+    identityVerificationRequired: false,
+    processing: false,
+    saveRejected: false,
     operationalError: true,
     cleanEditorReset: true,
   }), "operational_error");
   assert.equal(classifyPostSaveSignals({
     identityVerificationRequired: false,
     processing: false,
+    saveRejected: false,
     operationalError: false,
     cleanEditorReset: true,
   }), "editor_reset");
   assert.equal(classifyPostSaveSignals({
     identityVerificationRequired: false,
     processing: false,
+    saveRejected: false,
     operationalError: false,
     cleanEditorReset: false,
   }), "outcome_unknown");
@@ -205,6 +222,48 @@ test("post-save observation detects identity verification over the save dialog",
       </ytcp-auth-confirmation-dialog>
     `);
     assert.equal(await waitForPostSaveOutcome(page, 1_000), "identity_verification_required");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("post-save observation recognizes a structurally scoped video-editor warning", {
+  skip: chromiumExecutable ? false : "No Chromium executable is available",
+}, async (context) => {
+  const browser = await chromium.launch({
+    executablePath: chromiumExecutable,
+    headless: true,
+    args: ["--no-sandbox"],
+  }).catch((error) => {
+    context.skip(`Chromium cannot launch in this environment: ${String(error)}`);
+    return null;
+  });
+  if (!browser) {
+    return;
+  }
+  const page = await browser.newPage();
+
+  try {
+    await page.setContent(`
+      <ytcp-top-banner banner-location="VIDEO_EDITOR">
+        <ytcp-banner class="warning opened" style="display:block;width:500px;height:48px"></ytcp-banner>
+      </ytcp-top-banner>
+    `);
+    assert.equal(await waitForPostSaveOutcome(page, 1_000), "save_rejected");
+
+    await page.setContent(`
+      <ytcp-top-banner banner-location="OTHER">
+        <ytcp-banner class="warning opened" style="display:block;width:500px;height:48px"></ytcp-banner>
+      </ytcp-top-banner>
+    `);
+    assert.equal(await waitForPostSaveOutcome(page, 50), "outcome_unknown");
+
+    await page.setContent(`
+      <ytcp-top-banner banner-location="VIDEO_EDITOR">
+        <ytcp-banner class="info opened" style="display:block;width:500px;height:48px"></ytcp-banner>
+      </ytcp-top-banner>
+    `);
+    assert.equal(await waitForPostSaveOutcome(page, 50), "outcome_unknown");
   } finally {
     await browser.close();
   }

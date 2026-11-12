@@ -4,6 +4,20 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { loadRuntimeDefaults } from "../src/config.ts";
+import { discoverBrowserExecutable } from "../src/browserPreferences.ts";
+
+test("browser discovery prefers installed Chrome over the managed testing browser", async (context) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-installed-chrome-"));
+  const chromePath = path.join(tempDir, "google-chrome");
+  await fs.writeFile(chromePath, "#!/bin/sh\n", { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  process.env.PATH = tempDir;
+  context.after(() => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  });
+  assert.equal(discoverBrowserExecutable("chromium"), chromePath);
+});
 
 test("loadRuntimeDefaults merges config.json values", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-config-"));

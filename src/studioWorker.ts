@@ -4,6 +4,9 @@ import path from "node:path";
 import { chromium, firefox } from "playwright-core";
 import type { Browser, BrowserContext, BrowserType, Locator, Page } from "playwright-core";
 import { ensureDir, sanitizeFileComponent, timestampLabel } from "./fs-utils.ts";
+import { RecoveryBrowser } from "./recoveryBrowser.ts";
+import { SaveEvidence } from "./saveEvidence.ts";
+import { submitDirectEdit } from "./directEdit.ts";
 import type {
   BadgeState,
   StudioResult,
@@ -13,6 +16,8 @@ import type {
 
 export const CHROMIUM_IGNORED_DEFAULT_ARGS = [
   "--disable-sync",
+  // Keep Chromium shared memory on the dedicated /dev/shm filesystem instead of general temp storage.
+  "--disable-dev-shm-usage",
 ];
 const ENABLED_BUTTON_SELECTOR = "button:not([disabled]):not([aria-disabled='true'])";
 const ACTIONABLE_HOST_SELECTOR = "[role='button']:not([aria-disabled='true']):not([disabled])";
@@ -99,6 +104,7 @@ export class StudioSession {
   readonly #page: Page;
   readonly #options: StudioRunOptions;
   readonly #attached: boolean;
+  readonly #recoveryBrowser?: RecoveryBrowser;
 
   private constructor(
     context: BrowserContext,
@@ -106,12 +112,14 @@ export class StudioSession {
     options: StudioRunOptions,
     attached: boolean,
     browser?: Browser,
+    recoveryBrowser?: RecoveryBrowser,
   ) {
     this.#browser = browser;
     this.#context = context;
     this.#page = page;
     this.#options = options;
     this.#attached = attached;
+    this.#recoveryBrowser = recoveryBrowser;
   }
 
   static async open(options: StudioRunOptions): Promise<StudioSession> {
@@ -124,12 +132,6 @@ export class StudioSession {
       return await openAttachedChromiumSession(attachUrl, options);
     }
 
-    if (options.requireUserLaunchedBrowser) {
-      throw new Error(
-        "Identity verification requires an attached user-launched Chrome browser; launching a WebDriver-controlled browser would be rejected by Google.",
-      );
-    }
-
     if (!options.profileDir) {
       throw new Error(`Studio automation needs a profile directory when launching ${options.browserName}.`);
     }
@@ -137,6 +139,26 @@ export class StudioSession {
 
     if (!options.browserExecutablePath) {
       throw new Error(`Studio automation needs a browser executable when launching ${options.browserName}.`);
+    }
+
+    if (options.requireUserLaunchedBrowser) {
+      if (options.browserName !== "chromium" || options.headless) {
+        throw new Error("Identity recovery requires visible Google Chrome.");
+      }
+      const recoveryBrowser = await RecoveryBrowser.open(options.browserExecutablePath, options.profileDir);
+      try {
+        const context = recoveryBrowser.browser.contexts()[0];
+        const page = context.pages()[0] ?? await context.newPage();
+        if (await page.evaluate(() => navigator.webdriver)) {
+          throw new Error("Identity recovery browser unexpectedly reports navigator.webdriver=true.");
+        }
+        page.setDefaultTimeout(options.timeoutMs);
+        page.setDefaultNavigationTimeout(options.timeoutMs);
+        return new StudioSession(context, page, options, false, recoveryBrowser.browser, recoveryBrowser);
+      } catch (error) {
+        await recoveryBrowser.close();
+        throw error;
+      }
     }
 
     const browserType = selectBrowserType(options.browserName);
@@ -162,6 +184,10 @@ export class StudioSession {
   }
 
   async close(): Promise<void> {
+    if (this.#recoveryBrowser) {
+      await this.#recoveryBrowser.close();
+      return;
+    }
     if (this.#attached) {
       await this.#page.close().catch(() => {});
       await this.#browser?.close().catch(() => {});
@@ -210,9 +236,7 @@ export class StudioSession {
         policy,
       );
     } catch (error) {
-      if (this.#options.diagnosticsDir) {
-        diagnostics.push(...(await captureDiagnostics(page, videoId, this.#options.diagnosticsDir, "error")));
-      }
+      diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, this.#options, "error")));
       return {
         studioPath: "direct_editor",
         badgeState: "unknown",
@@ -689,7 +713,13 @@ async function handleEditorPage(
     }
   }
 
-  if (!policy.beginSubmission()) {
+  const directOutcome = options.headless && options.browserName === "chromium" ?
+    await submitDirectEdit(page, videoId, {
+      beginSubmission: policy.beginSubmission,
+      timeoutMs: options.timeoutMs,
+      identityDialogSelector: STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
+    }) : undefined;
+  if (directOutcome?.state === "submission_suppressed" || (!directOutcome && !policy.beginSubmission())) {
     logStage(videoId, "submission_suppressed hold_acquisition_failed");
     return {
       studioPath,
@@ -701,79 +731,113 @@ async function handleEditorPage(
     };
   }
 
-  const saveButton = locateSaveButton(page);
-  logStage(videoId, "clicking_save");
-  await saveButton.scrollIntoViewIfNeeded().catch(() => {});
-  try {
-    await saveButton.click({ timeout: 3_000 });
-  } catch {
-    logStage(videoId, "save_click_outcome_unknown");
-  }
-  logStage(videoId, "acknowledging_confirm_dialog");
-  const confirmation = await acknowledgeAndConfirm(page, videoId);
-  if (confirmation === "confirmation_failed") {
-    return await buildConfirmationFailedResult(page, videoId, options, diagnostics);
+  if (directOutcome) {
+    logStage(videoId, `direct_save_outcome state=${directOutcome.state}`);
+    if (directOutcome.state === "unavailable") {
+      diagnostics.push(...await maybeCaptureDiagnostics(page, videoId, options, "direct-save-unavailable"));
+      return { studioPath, badgeState, editorState: "not_available", finalStatus: "studio_not_available",
+        summary: directOutcome.summary, diagnostics };
+    }
+    if (directOutcome.state === "identity_rejected") {
+      const result = await buildIdentityVerificationRequiredResult(page, videoId, options, diagnostics);
+      result.identitySaveRejected = true;
+      result.summary = "YouTube rejected the direct save for authentication; a later scheduled run can retry automatically.";
+      return result;
+    }
+    if (directOutcome.state === "accepted") {
+      // A scheduled response alone is insufficient. Navigation also cancels any
+      // pending prompt from the isolated, non-submitting authentication preflight.
+      await openDirectEditor(page, buildStudioEditorUrl(videoId), options);
+      if (await confirmStudioProcessingState(page)) {
+        logStage(videoId, "processing_confirmed_after_direct_save");
+        return buildSaveSubmittedResult(studioPath, badgeState, diagnostics);
+      }
+    }
+    return await buildSubmissionOutcomeUnknownResult(page, videoId, options, diagnostics,
+      "direct-save-outcome-unknown", directOutcome.state === "unknown" ? directOutcome.summary :
+        "YouTube accepted the direct edit, but fresh processing could not be confirmed; automatic retries are held.");
   }
 
-  logStage(videoId, "waiting_for_post_save_outcome");
-  let postSaveOutcome = await waitForPostSaveOutcome(
-    page,
-    Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS),
-  );
-  if (
-    postSaveOutcome === "identity_verification_required" &&
-    !options.headless &&
-    await waitForInteractiveIdentityVerification(page, videoId, options)
-  ) {
-    postSaveOutcome = await waitForPostSaveOutcome(
+  const evidence = new SaveEvidence(page, videoId);
+  try {
+    const saveButton = locateSaveButton(page);
+    logStage(videoId, "clicking_save");
+    await saveButton.scrollIntoViewIfNeeded().catch(() => {});
+    try {
+      await saveButton.click({ timeout: 3_000 });
+    } catch {
+      logStage(videoId, "save_click_outcome_unknown");
+    }
+    logStage(videoId, "acknowledging_confirm_dialog");
+    const confirmation = await acknowledgeAndConfirm(page, videoId);
+    if (confirmation === "confirmation_failed") {
+      return await buildConfirmationFailedResult(page, videoId, options, diagnostics);
+    }
+
+    logStage(videoId, "waiting_for_post_save_outcome");
+    let postSaveOutcome = await waitForPostSaveOutcome(
       page,
       Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS),
     );
-  }
-  if (postSaveOutcome === "processing") {
-    logStage(videoId, "processing_confirmed_after_save");
-    return {
-      studioPath,
-      badgeState,
-      editorState: "save_submitted",
-      finalStatus: "processing_after_save",
-      summary: "Studio indicates the video edit is now processing.",
-      diagnostics,
-    };
-  }
-  if (postSaveOutcome === "identity_verification_required") {
-    return await buildIdentityVerificationRequiredResult(page, videoId, options, diagnostics);
-  }
-  if (postSaveOutcome === "save_rejected") {
-    logStage(videoId, "save_rejected_changes_not_saved");
-    diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "save-rejected")));
-    return {
-      studioPath: "direct_editor",
-      badgeState: "unknown",
-      editorState: "save_rejected",
-      finalStatus: "studio_save_rejected",
-      summary: "Studio explicitly reported that the recent changes were not saved; this attempt is safe to retry.",
-      diagnostics,
-    };
-  }
+    if (
+      postSaveOutcome === "identity_verification_required" &&
+      !options.headless &&
+      await waitForInteractiveIdentityVerification(page, videoId, options)
+    ) {
+      postSaveOutcome = await waitForPostSaveOutcome(
+        page,
+        Math.min(options.timeoutMs, POST_SAVE_CONFIRMATION_TIMEOUT_MS),
+      );
+    }
+    if (postSaveOutcome === "processing") {
+      logStage(videoId, "processing_confirmed_after_save");
+      return buildSaveSubmittedResult(studioPath, badgeState, diagnostics);
+    }
+    if (postSaveOutcome === "identity_verification_required") {
+      const result = await buildIdentityVerificationRequiredResult(page, videoId, options, diagnostics);
+      if (options.headless) {
+        result.identitySaveRejected = await evidence.closePageAndConfirmIdentityRejection();
+      }
+      return result;
+    }
+    if (postSaveOutcome === "save_rejected") {
+      logStage(videoId, "save_rejected_changes_not_saved");
+      diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "save-rejected")));
+      return {
+        studioPath: "direct_editor",
+        badgeState: "unknown",
+        editorState: "save_rejected",
+        finalStatus: "studio_save_rejected",
+        summary: "Studio explicitly reported that the recent changes were not saved; this attempt is safe to retry.",
+        diagnostics,
+      };
+    }
 
-  logStage(videoId, `post_save_outcome_unknown state=${postSaveOutcome}`);
-  return await buildSubmissionOutcomeUnknownResult(
-    page,
-    videoId,
-    options,
-    diagnostics,
-    postSaveOutcome === "editor_reset" ?
-      "post-save-editor-reset" :
-      postSaveOutcome === "operational_error" ?
-        "post-save-operational-error" :
-        "post-save-outcome-unknown",
-    postSaveOutcome === "editor_reset" ?
-      "Studio returned to a clean editor without a durable processing signal; automatic retries are held." :
-      postSaveOutcome === "operational_error" ?
-        "Studio reported an operational error after the save attempt; the outcome is unknown and automatic retries are held." :
-        "Save was attempted, but Studio did not expose a definitive outcome; automatic retries are held.",
-  );
+    logStage(videoId, `post_save_outcome_unknown state=${postSaveOutcome}`);
+    return await buildSubmissionOutcomeUnknownResult(
+      page,
+      videoId,
+      options,
+      diagnostics,
+      postSaveOutcome === "editor_reset" ?
+        "post-save-editor-reset" :
+        postSaveOutcome === "operational_error" ?
+          "post-save-operational-error" :
+          "post-save-outcome-unknown",
+      postSaveOutcome === "editor_reset" ?
+        "Studio returned to a clean editor without a durable processing signal; automatic retries are held." :
+        postSaveOutcome === "operational_error" ?
+          "Studio reported an operational error after the save attempt; the outcome is unknown and automatic retries are held." :
+          "Save was attempted, but Studio did not expose a definitive outcome; automatic retries are held.",
+    );
+  } finally {
+    evidence.dispose();
+  }
+}
+
+function buildSaveSubmittedResult(studioPath: "direct_editor", badgeState: BadgeState, diagnostics: string[]): StudioResult {
+  return { studioPath, badgeState, editorState: "save_submitted", finalStatus: "processing_after_save",
+    summary: "Studio indicates the video edit is now processing.", diagnostics };
 }
 
 function locateEditorLink(page: Page): Locator {
@@ -1032,6 +1096,7 @@ async function waitForInteractiveIdentityVerification(
   options: StudioRunOptions,
 ): Promise<boolean> {
   logStage(videoId, "waiting_for_interactive_identity_verification");
+  await page.bringToFront();
   const timeoutMs = Math.max(options.timeoutMs, INTERACTIVE_IDENTITY_VERIFICATION_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs;
   const context = page.context();
@@ -1714,7 +1779,7 @@ async function countVisibleSelectors(page: Page, selectors: string[]): Promise<n
   return total;
 }
 
-async function maybeCaptureDiagnostics(
+export async function maybeCaptureDiagnostics(
   page: Page,
   videoId: string,
   options: StudioRunOptions,
@@ -1723,7 +1788,15 @@ async function maybeCaptureDiagnostics(
   if (!options.diagnosticsDir) {
     return [];
   }
-  return await captureDiagnostics(page, videoId, options.diagnosticsDir, label);
+  try {
+    return await captureDiagnostics(page, videoId, options.diagnosticsDir, label);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(
+      `${new Date().toISOString()} [studio:${videoId}] diagnostic_capture_failed label=${label}: ${message}`,
+    );
+    return [];
+  }
 }
 
 async function captureDiagnostics(

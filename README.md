@@ -64,46 +64,45 @@ video in a visible browser with:
 yarn retry-save -- --video VIDEO_ID --no-headless
 ```
 
-Google rejects account reauthentication in a WebDriver-launched browser. If the hold
-reason is `identity_verification_required`, start normal Google Chrome with the profile
-configured by `profileDir` in one terminal. Pause the recurring timer first if it is
-installed so nothing else can open the profile during recovery:
+Scheduled runs stay headless. Installed Google Chrome is preferred over Playwright's
+Chrome for Testing so scheduled runs and recovery use the same browser and profile.
+Headless Chrome prepares the one-frame trim in Studio, runs Studio's authentication
+preflight without allowing it to submit an edit, then sends the prepared edit once
+through Studio's direct request client. Silent reauthentication can therefore recover
+without opening a browser window or asking you to complete verification.
+
+If YouTube explicitly rejects that request for authentication, the database records
+`identity_save_rejected`. A later scheduled run checks the video again and may retry
+once, keeping other videos observation-only until recovery succeeds. Another confirmed
+rejection waits for another scheduled run; there is no immediate retry loop. A successful
+API response must also be followed by fresh, stable processing evidence before the
+hold is cleared.
+
+Lost responses, interrupted retries (`identity_recovery_started`), and historical
+identity holds without rejection evidence remain held to prevent duplicate permanent
+trims. Google may still require interactive verification; use the manual recovery below
+when automatic recovery cannot complete. Firefox retains the UI save workflow.
+
+For a manual identity-held retry, pause the timer if installed, then run the command
+above. It now opens and closes normal Chrome itself; no separate Chrome launch or
+DevTools port setup is needed. The recovery browser must report
+`navigator.webdriver=false`, and it uses the same password-store settings as the
+scheduled browser. Credentials and verification steps remain under your control.
 
 ```bash
 systemctl --user stop youtube-hdr-editor.timer
-```
-
-Then launch the recovery browser:
-
-```bash
-google-chrome --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.config/chromium" \
-  --password-store=basic --use-mock-keychain \
-  --no-first-run --no-default-browser-check
-```
-
-Then attach the one-video retry from another terminal:
-
-```bash
-yarn retry-save -- --video VIDEO_ID --no-headless \
-  --browser-connect-url http://127.0.0.1:9222
-```
-
-The retry verifies that the attached page is from a normal user-launched browser
-(`navigator.webdriver` is false), then waits for interactive YouTube identity
-verification. The password-store flags match Playwright's unattended Chromium defaults
-so the scheduled browser can reuse the refreshed login. Credentials and verification
-steps remain under user control. When the retry finishes, close the dedicated Chrome
-window before restarting the timer so the profile is not left locked:
-
-```bash
+yarn retry-save -- --video VIDEO_ID --no-headless
 systemctl --user start youtube-hdr-editor.timer
 ```
 
+You can still attach to a normal Chrome you launched yourself with
+`--browser-connect-url http://127.0.0.1:9222`. Close that externally owned Chrome
+before restarting the timer so it does not keep the profile locked.
+
 Only one run may use a given database at a time; a concurrent timer or manual run
 fails before opening Studio. If a process is killed, the next run records it as
-interrupted but keeps any submission hold. Automatic runs remain observation-only,
-while the explicit visible retry can safely take ownership of that hold. An identity
+interrupted but keeps any submission hold. An interrupted save remains observation-only,
+while an explicit visible retry can take ownership of that hold. An identity
 verification hold pauses submissions account-wide so the challenge cannot spread to
 other videos.
 
@@ -114,6 +113,9 @@ Install the bundled user-level `systemd` timer:
 ```bash
 ./scripts/install-systemd-user-timer.sh
 ```
+
+Routine checks and automatic recovery are headless. Interactive manual recovery needs
+a usable desktop session.
 
 That enables a `youtube-hdr-editor.timer` which runs `yarn rerun` every 10 minutes.
 The generated service also has a 15-minute timeout so a wedged browser run cannot
@@ -139,8 +141,9 @@ sudo loginctl enable-linger "$USER"
 
 `yarn rerun` runs public and Studio checks for the full configured `videoIds` list every
 time. SQLite submission holds prevent it from making another permanent edit after an
-unknown save outcome or identity-verification challenge. Identity verification is an
-account-wide gate; other videos stay observation-only until that hold is recovered. A
+unknown save outcome. A confirmed authentication rejection permits one retry on a later
+scheduled run. Identity verification is an account-wide gate; other videos stay
+observation-only until that hold is recovered. A
 hold is released only after Studio reports processing or HDR is detected. `yarn status`
 lists active holds.
 

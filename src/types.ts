@@ -36,7 +36,17 @@ export type FinalStatus =
 export type SubmissionHoldReason =
   | "submission_started"
   | "save_outcome_unknown"
-  | "identity_verification_required";
+  | "identity_verification_required"
+  | "identity_save_rejected"
+  | "identity_recovery_started";
+
+export const IDENTITY_HOLD_REASONS = [
+  "identity_verification_required", "identity_save_rejected", "identity_recovery_started",
+] as const;
+
+export function isIdentityHoldReason(reason: SubmissionHoldReason): boolean {
+  return IDENTITY_HOLD_REASONS.some((identityReason) => identityReason === reason);
+}
 
 export interface SubmissionHold {
   videoId: string;
@@ -88,6 +98,7 @@ export interface StudioResult {
   finalStatus: FinalStatus;
   summary: string;
   diagnostics: string[];
+  identitySaveRejected?: boolean;
 }
 
 export interface VideoResult {
@@ -105,10 +116,14 @@ export interface VideoResult {
   };
 }
 
+export type RunStatus = "in_progress" | "completed" | "failed" | "interrupted";
+
 export interface RunRecord {
   id: number;
   startedAt: string;
   finishedAt: string | null;
+  status: RunStatus;
+  errorSummary: string | null;
   channelId: string;
   videoCount: number;
   headless: boolean;

@@ -54,6 +54,9 @@ After=default.target
 Type=oneshot
 WorkingDirectory=${REPO_DIR}
 Environment=PATH=${RUNTIME_PATH}
+# Scheduled checks are headless; a confirmed authentication rejection may need a visible recovery window.
+Environment=DISPLAY=${DISPLAY:-}
+Environment=WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}
 ExecStart=${YARN_BIN} rerun
 TimeoutStartSec=${SERVICE_TIMEOUT_SECONDS}s
 TimeoutStopSec=30s

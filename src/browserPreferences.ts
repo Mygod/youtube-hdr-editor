@@ -15,6 +15,16 @@ export function resolveDefaultBrowser(): BrowserEngine {
 }
 
 export function discoverBrowserExecutable(browserName: BrowserEngine): string | undefined {
+  // Use the same installed browser for scheduled runs and interactive account recovery.
+  // A Playwright update must not silently switch this signed-in profile to Chrome for Testing.
+  if (browserName === "chromium") {
+    for (const candidate of ["google-chrome", "google-chrome-stable"]) {
+      const resolved = findExecutableInPath(candidate);
+      if (resolved) {
+        return resolved;
+      }
+    }
+  }
   const managedExecutable = discoverManagedBrowserExecutable(browserName);
   if (managedExecutable) {
     return managedExecutable;

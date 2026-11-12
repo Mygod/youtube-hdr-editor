@@ -4,6 +4,7 @@ import { Persistence } from "./persistence.ts";
 import { runPublicCheck } from "./publicCheck.ts";
 import { RunLock } from "./runLock.ts";
 import { StudioSession } from "./studioWorker.ts";
+import { isIdentityHoldReason } from "./types.ts";
 import type { RunConfig, StudioRunPolicy, SubmissionHold, VideoResult } from "./types.ts";
 
 export async function runBatch(config: RunConfig): Promise<{
@@ -30,6 +31,7 @@ export async function runBatch(config: RunConfig): Promise<{
   let retryHold: SubmissionHold | null = null;
   const results: VideoResult[] = [];
   let studioSession: StudioSession | null = null;
+  let runFailure: string | null = null;
   try {
     db.finishInterruptedRuns(new Date().toISOString());
     if (config.retryUnverified) {
@@ -52,11 +54,11 @@ export async function runBatch(config: RunConfig): Promise<{
         );
       }
       if (
-        retryHold.reason === "identity_verification_required" &&
-        (config.browserName !== "chromium" || !config.browserConnectUrl)
+        isIdentityHoldReason(retryHold.reason) &&
+        config.browserName !== "chromium"
       ) {
         throw new Error(
-          "Identity-verification retries require attaching to a visible, user-launched Google Chrome. Start Chrome with --remote-debugging-port=9222, the configured --user-data-dir, --password-store=basic, and --use-mock-keychain; then pass --browser-connect-url http://127.0.0.1:9222.",
+          "Identity-verification retries require visible Google Chrome.",
         );
       }
     }
@@ -75,7 +77,12 @@ export async function runBatch(config: RunConfig): Promise<{
       const videoStartedAt = new Date().toISOString();
       const publicResult = await runPublicCheck(videoId);
       const existingHold = db.getSubmissionHold(videoId);
-      const submissionBlock = existingHold ?? db.getIdentityVerificationHold();
+      const identityHold = db.getIdentityVerificationHold();
+      const submissionBlock = existingHold ?? identityHold;
+      const automaticRetry = !config.retryUnverified && config.headless && config.browserName === "chromium" &&
+        existingHold?.reason === "identity_save_rejected" && existingHold.sourceRunId !== activeRunId &&
+        identityHold?.videoId === videoId;
+      const heldRetry = config.retryUnverified ? retryHold : automaticRetry ? existingHold : null;
 
       let result: VideoResult;
       if (publicResult.status === "hdr_present") {
@@ -103,17 +110,18 @@ export async function runBatch(config: RunConfig): Promise<{
           headless: config.headless,
           timeoutMs: config.timeoutMs,
           diagnosticsDir: config.diagnosticsDir,
-          requireUserLaunchedBrowser: retryHold?.reason === "identity_verification_required",
+          requireUserLaunchedBrowser: Boolean(retryHold && isIdentityHoldReason(retryHold.reason)),
         });
         let acquiredSubmissionHold = false;
         let submissionStartedByRun = false;
         let policy: StudioRunPolicy;
-        if (config.retryUnverified) {
+        if (heldRetry) {
+          if (automaticRetry) console.log(`${new Date().toISOString()} [studio:${videoId}] retrying_confirmed_identity_rejection`);
           policy = {
             mode: "submit",
             beginSubmission: () => {
               submissionStartedByRun = db.tryStartHeldSubmissionRetry({
-                previousHold: retryHold!,
+                previousHold: heldRetry,
                 startedAt: new Date().toISOString(),
                 runId: activeRunId,
               });
@@ -143,6 +151,12 @@ export async function runBatch(config: RunConfig): Promise<{
           };
         }
         const studioResult = await studioSession.run(videoId, policy);
+        if (studioResult.finalStatus === "studio_identity_verification_required") {
+          // End this attempt and any pending preflight. A proven rejection may be
+          // retried once on a later scheduled run, never in an immediate loop.
+          await studioSession.close();
+          studioSession = null;
+        }
         result = {
           videoId,
           publicCheckStatus: publicResult.status,
@@ -174,14 +188,14 @@ export async function runBatch(config: RunConfig): Promise<{
         } else if (result.finalStatus === "studio_identity_verification_required") {
           db.recordSubmissionHoldOutcome({
             videoId,
-            reason: "identity_verification_required",
+            reason: studioResult.identitySaveRejected ? "identity_save_rejected" : "identity_verification_required",
             heldAt: result.timestamps.finishedAt,
             sourceRunId: activeRunId,
           });
         } else if (result.finalStatus === "submission_outcome_unknown") {
           db.recordSubmissionHoldOutcome({
             videoId,
-            reason: "save_outcome_unknown",
+            reason: heldRetry && isIdentityHoldReason(heldRetry.reason) ? "identity_recovery_started" : "save_outcome_unknown",
             heldAt: result.timestamps.finishedAt,
             sourceRunId: activeRunId,
           });
@@ -190,9 +204,9 @@ export async function runBatch(config: RunConfig): Promise<{
             db.clearSubmissionHoldOwnedByRun(videoId, activeRunId);
           }
         } else if (result.finalStatus === "studio_confirmation_failed") {
-          if (retryHold) {
+          if (heldRetry) {
             db.restoreSubmissionRetry({
-              previousHold: retryHold,
+              previousHold: heldRetry,
               retryRunId: activeRunId,
             });
           } else if (acquiredSubmissionHold) {
@@ -210,21 +224,41 @@ export async function runBatch(config: RunConfig): Promise<{
     }
 
     return { runId: activeRunId, results };
+  } catch (error) {
+    runFailure = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
+    const batchBodySucceeded = runFailure === null;
+    let closeError: unknown;
     try {
-      if (runId !== undefined) {
-        db.finishRun(runId, new Date().toISOString());
+      await studioSession?.close();
+    } catch (error) {
+      closeError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (batchBodySucceeded) {
+        runFailure = `Studio session cleanup failed: ${message}`;
+      } else {
+        console.warn(`Studio session cleanup also failed: ${message}`);
+      }
+    }
+    try {
+      try {
+        if (runId !== undefined) {
+          const finishedAt = new Date().toISOString();
+          if (runFailure === null) {
+            db.finishRun(runId, finishedAt);
+          } else {
+            db.failRun(runId, finishedAt, runFailure);
+          }
+        }
+      } finally {
+        db.close();
       }
     } finally {
-      try {
-        await studioSession?.close();
-      } finally {
-        try {
-          db.close();
-        } finally {
-          runLock.release();
-        }
-      }
+      runLock.release();
+    }
+    if (batchBodySucceeded && closeError !== undefined) {
+      throw closeError;
     }
   }
 }

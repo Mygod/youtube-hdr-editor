@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { chromium } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import { discoverBrowserExecutable } from "../src/browserPreferences.ts";
 import {
   buildStudioEditorUrl,
@@ -8,6 +12,7 @@ import {
   classifyPostSaveSignals,
   hasYouTubeSignInPrompt,
   isSignInRequiredUrl,
+  maybeCaptureDiagnostics,
   POST_SAVE_PROCESSING_STABILITY_MS,
   STUDIO_CLEAN_EDITOR_RESET_SELECTOR,
   STUDIO_IDENTITY_VERIFICATION_DIALOG_SELECTOR,
@@ -60,11 +65,53 @@ test("does not treat ordinary Studio page text as sign-in prompt", () => {
   );
 });
 
-test("keeps unattended Chromium on Playwright's non-interactive keychain defaults", () => {
+test("keeps Chromium sync disabled and shared memory off general temp storage", () => {
   assert.deepEqual(
     CHROMIUM_IGNORED_DEFAULT_ARGS,
-    ["--disable-sync"],
+    ["--disable-sync", "--disable-dev-shm-usage"],
   );
+});
+
+test("diagnostic capture remains best effort when the page has crashed", async () => {
+  const diagnosticsDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-diagnostics-"));
+  let locator: Locator;
+  locator = {
+    count: async () => 0,
+    evaluateAll: async () => [],
+    first: () => locator,
+    innerText: async () => "",
+  } as unknown as Locator;
+  const page = {
+    content: async () => {
+      throw new Error("Target crashed");
+    },
+    locator: () => locator,
+  } as unknown as Page;
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...values: unknown[]) => warnings.push(values.map(String).join(" "));
+
+  try {
+    assert.deepEqual(
+      await maybeCaptureDiagnostics(
+        page,
+        "abc123",
+        {
+          browserName: "chromium",
+          headless: true,
+          timeoutMs: 1_000,
+          diagnosticsDir,
+        },
+        "error",
+      ),
+      [],
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /diagnostic_capture_failed label=error: Target crashed/);
 });
 
 test("scopes save and identity dialogs to their owning Studio components", () => {

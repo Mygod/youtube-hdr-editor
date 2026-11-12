@@ -1,8 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { ensureDir } from "./fs-utils.ts";
+import { IDENTITY_HOLD_REASONS, isIdentityHoldReason } from "./types.ts";
 import type {
   RunRecord,
+  RunStatus,
   SubmissionHold,
   SubmissionHoldReason,
   VideoResult,
@@ -27,7 +29,9 @@ export class Persistence {
         channel_id TEXT NOT NULL,
         video_count INTEGER NOT NULL,
         headless INTEGER NOT NULL,
-        requested_video_ids_json TEXT NOT NULL DEFAULT '[]'
+        requested_video_ids_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'in_progress',
+        error_summary TEXT
       );
       CREATE TABLE IF NOT EXISTS video_results (
         run_id INTEGER NOT NULL,
@@ -45,13 +49,57 @@ export class Persistence {
         FOREIGN KEY (run_id) REFERENCES runs(id)
       );
     `);
+
+    const runColumns = new Set(
+      this.#db
+        .prepare("PRAGMA table_info(runs)")
+        .all()
+        .map((row) => String(row.name)),
+    );
+    const statusMigrationNeeded = !runColumns.has("status");
+    this.#db.exec("BEGIN IMMEDIATE");
     try {
-      this.#db.exec("ALTER TABLE runs ADD COLUMN requested_video_ids_json TEXT NOT NULL DEFAULT '[]'");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/duplicate column name/i.test(message)) {
-        throw error;
+      if (!runColumns.has("requested_video_ids_json")) {
+        this.#db.exec(
+          "ALTER TABLE runs ADD COLUMN requested_video_ids_json TEXT NOT NULL DEFAULT '[]'",
+        );
       }
+      if (statusMigrationNeeded) {
+        this.#db.exec(
+          "ALTER TABLE runs ADD COLUMN status TEXT NOT NULL DEFAULT 'in_progress'",
+        );
+      }
+      if (!runColumns.has("error_summary")) {
+        this.#db.exec("ALTER TABLE runs ADD COLUMN error_summary TEXT");
+      }
+      if (statusMigrationNeeded) {
+        this.#db.exec(`
+          UPDATE runs
+          SET
+            status = CASE
+              WHEN finished_at IS NULL THEN 'in_progress'
+              WHEN (
+                SELECT COUNT(*)
+                FROM video_results
+                WHERE video_results.run_id = runs.id
+              ) = video_count THEN 'completed'
+              ELSE 'failed'
+            END,
+            error_summary = CASE
+              WHEN finished_at IS NOT NULL AND (
+                SELECT COUNT(*)
+                FROM video_results
+                WHERE video_results.run_id = runs.id
+              ) < video_count
+              THEN 'Legacy run ended before every requested video produced a result.'
+              ELSE NULL
+            END
+        `);
+      }
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
     }
 
     this.#db.exec("BEGIN IMMEDIATE");
@@ -163,12 +211,35 @@ export class Persistence {
   }
 
   finishRun(runId: number, finishedAt: string): void {
-    this.#db.prepare("UPDATE runs SET finished_at = ? WHERE id = ?").run(finishedAt, runId);
+    this.#db
+      .prepare(`
+        UPDATE runs
+        SET finished_at = ?, status = 'completed', error_summary = NULL
+        WHERE id = ?
+      `)
+      .run(finishedAt, runId);
+  }
+
+  failRun(runId: number, finishedAt: string, errorSummary: string): void {
+    this.#db
+      .prepare(`
+        UPDATE runs
+        SET finished_at = ?, status = 'failed', error_summary = ?
+        WHERE id = ?
+      `)
+      .run(finishedAt, errorSummary, runId);
   }
 
   finishInterruptedRuns(recoveredAt: string): number {
     const result = this.#db
-      .prepare("UPDATE runs SET finished_at = ? WHERE finished_at IS NULL")
+      .prepare(`
+        UPDATE runs
+        SET
+          finished_at = ?,
+          status = 'interrupted',
+          error_summary = 'The previous process ended before it finalized this run.'
+        WHERE finished_at IS NULL
+      `)
       .run(recoveredAt);
     return Number(result.changes);
   }
@@ -222,7 +293,7 @@ export class Persistence {
       .prepare(`
         UPDATE submission_holds
         SET reason = ?, updated_at = ?
-        WHERE video_id = ? AND reason = 'submission_started' AND source_run_id = ?
+        WHERE video_id = ? AND reason IN ('submission_started', 'identity_recovery_started') AND source_run_id = ?
       `)
       .run(input.reason, input.heldAt, input.videoId, input.sourceRunId);
     if (Number(updated.changes) === 1) {
@@ -245,7 +316,7 @@ export class Persistence {
     const result = this.#db
       .prepare(`
         UPDATE submission_holds
-        SET reason = 'submission_started', updated_at = ?, source_run_id = ?
+        SET reason = ?, updated_at = ?, source_run_id = ?
         WHERE video_id = ?
           AND reason = ?
           AND first_held_at = ?
@@ -257,6 +328,7 @@ export class Persistence {
           )
       `)
       .run(
+        isIdentityHoldReason(input.previousHold.reason) ? "identity_recovery_started" : "submission_started",
         input.startedAt,
         input.runId,
         input.previousHold.videoId,
@@ -278,7 +350,7 @@ export class Persistence {
         UPDATE submission_holds
         SET reason = ?, first_held_at = ?, updated_at = ?, source_run_id = ?
         WHERE video_id = ?
-          AND reason = 'submission_started'
+          AND reason IN ('submission_started', 'identity_recovery_started')
           AND source_run_id = ?
       `)
       .run(
@@ -340,11 +412,11 @@ export class Persistence {
       .prepare(`
         SELECT video_id, reason, first_held_at, updated_at, source_run_id
         FROM submission_holds
-        WHERE reason = 'identity_verification_required'
+        WHERE reason IN (?, ?, ?)
         ORDER BY first_held_at ASC, video_id ASC
         LIMIT 1
       `)
-      .get();
+      .get(...IDENTITY_HOLD_REASONS);
     return row ? mapSubmissionHold(row) : null;
   }
 
@@ -361,7 +433,8 @@ export class Persistence {
 
   getRuns(limit?: number): RunRecord[] {
     const query = `
-      SELECT id, started_at, finished_at, channel_id, video_count, headless, requested_video_ids_json
+      SELECT id, started_at, finished_at, status, error_summary,
+             channel_id, video_count, headless, requested_video_ids_json
       FROM runs
       ORDER BY id DESC
       ${limit ? `LIMIT ${limit}` : ""}
@@ -373,6 +446,8 @@ export class Persistence {
         id: Number(row.id),
         startedAt: String(row.started_at),
         finishedAt: row.finished_at ? String(row.finished_at) : null,
+        status: String(row.status) as RunStatus,
+        errorSummary: row.error_summary ? String(row.error_summary) : null,
         channelId: String(row.channel_id),
         videoCount: Number(row.video_count),
         headless: Boolean(row.headless),
@@ -387,7 +462,8 @@ export class Persistence {
   getRun(runId: number): RunRecord | null {
     const row = this.#db
       .prepare(`
-        SELECT id, started_at, finished_at, channel_id, video_count, headless, requested_video_ids_json
+        SELECT id, started_at, finished_at, status, error_summary,
+               channel_id, video_count, headless, requested_video_ids_json
         FROM runs
         WHERE id = ?
       `)
@@ -399,6 +475,8 @@ export class Persistence {
       id: Number(row.id),
       startedAt: String(row.started_at),
       finishedAt: row.finished_at ? String(row.finished_at) : null,
+      status: String(row.status) as RunStatus,
+      errorSummary: row.error_summary ? String(row.error_summary) : null,
       channelId: String(row.channel_id),
       videoCount: Number(row.video_count),
       headless: Boolean(row.headless),

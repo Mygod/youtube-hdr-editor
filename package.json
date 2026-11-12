@@ -20,6 +20,8 @@
     "node": ">=23"
   },
   "dependencies": {
+    "@puppeteer/browsers": "^3.2.2",
+    "get-port": "^7.2.0",
     "playwright-core": "^1.62.1"
   }
 }

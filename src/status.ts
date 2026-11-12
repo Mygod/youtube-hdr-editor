@@ -34,6 +34,7 @@ function renderRunBlock(run: RunRecord, videoResults: VideoResult[]): string {
     `Run #${run.id}`,
     `started=${run.startedAt}`,
     `finished=${run.finishedAt ?? "in_progress"}`,
+    `status=${run.status}`,
     `channel=${run.channelId}`,
     `videos=${run.videoCount}`,
     `headless=${run.headless}`,
@@ -44,5 +45,5 @@ function renderRunBlock(run: RunRecord, videoResults: VideoResult[]): string {
       `  ${result.videoId} public=${result.publicCheckStatus} studio=${result.studioPath} badge=${result.badgeState} editor=${result.editorState} final=${result.finalStatus}`,
   );
 
-  return [header, ...lines].join("\n");
+  return [header, ...(run.errorSummary ? [`  run_error=${run.errorSummary}`] : []), ...lines].join("\n");
 }

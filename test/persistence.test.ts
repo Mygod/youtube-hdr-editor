@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Persistence } from "../src/persistence.ts";
+import { renderStatus } from "../src/status.ts";
 
 test("Persistence records requested video ids with each run", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-db-"));
@@ -58,6 +59,50 @@ test("Persistence records requested video ids with each run", async () => {
   } finally {
     db.close();
   }
+});
+
+test("Persistence records and renders explicit run outcomes", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-run-outcomes-"));
+  const dbPath = path.join(tempDir, "youtube-hdr.sqlite");
+  const db = await Persistence.open(dbPath);
+
+  const completedRunId = db.createRun({
+    startedAt: "2026-08-29T00:00:00.000Z",
+    channelId: "auto",
+    videoCount: 0,
+    headless: true,
+    requestedVideoIds: [],
+  });
+  db.finishRun(completedRunId, "2026-08-29T00:01:00.000Z");
+
+  const failedRunId = db.createRun({
+    startedAt: "2026-08-29T00:02:00.000Z",
+    channelId: "auto",
+    videoCount: 1,
+    headless: true,
+    requestedVideoIds: ["abc123"],
+  });
+  db.failRun(failedRunId, "2026-08-29T00:03:00.000Z", "browser target crashed");
+
+  const interruptedRunId = db.createRun({
+    startedAt: "2026-08-29T00:04:00.000Z",
+    channelId: "auto",
+    videoCount: 1,
+    headless: true,
+    requestedVideoIds: ["def456"],
+  });
+  assert.equal(db.finishInterruptedRuns("2026-08-29T00:05:00.000Z"), 1);
+
+  assert.equal(db.getRun(completedRunId)?.status, "completed");
+  assert.equal(db.getRun(failedRunId)?.status, "failed");
+  assert.equal(db.getRun(failedRunId)?.errorSummary, "browser target crashed");
+  assert.equal(db.getRun(interruptedRunId)?.status, "interrupted");
+  db.close();
+
+  const status = await renderStatus(dbPath, false);
+  assert.match(status, /status=failed/);
+  assert.match(status, /run_error=browser target crashed/);
+  assert.match(status, /status=interrupted/);
 });
 
 test("Persistence acquires, updates, preserves, and clears submission holds", async () => {
@@ -193,6 +238,48 @@ test("Persistence refuses to retry a hold owned by an unfinished run", async () 
   }), false);
   assert.deepEqual(db.getSubmissionHold("abc123"), previousHold);
   db.close();
+});
+
+test("an interrupted identity recovery keeps the account gate across database restarts", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "youtube-hdr-identity-recovery-"));
+  const dbPath = path.join(tempDir, "youtube-hdr.sqlite");
+  let db = await Persistence.open(dbPath);
+  const sourceRunId = db.createRun({
+    startedAt: "2026-11-10T00:00:00.000Z", channelId: "auto", videoCount: 1,
+    headless: true, requestedVideoIds: ["abc123"],
+  });
+  db.tryAcquireSubmissionHold({
+    videoId: "abc123", reason: "identity_save_rejected", sourceRunId,
+    heldAt: "2026-11-10T00:00:30.000Z",
+  });
+  db.finishRun(sourceRunId, "2026-11-10T00:01:00.000Z");
+  const previousHold = db.getIdentityVerificationHold()!;
+  const retryRunId = db.createRun({
+    startedAt: "2026-11-10T00:10:00.000Z", channelId: "auto", videoCount: 1,
+    headless: true, requestedVideoIds: ["abc123"],
+  });
+  assert.equal(db.tryStartHeldSubmissionRetry({
+    previousHold, runId: retryRunId, startedAt: "2026-11-10T00:10:30.000Z",
+  }), true);
+  assert.equal(db.getIdentityVerificationHold()?.reason, "identity_recovery_started");
+  assert.equal(db.recordSubmissionHoldOutcome({
+    videoId: "abc123", reason: "identity_save_rejected", sourceRunId,
+    heldAt: "2026-11-10T00:10:40.000Z",
+  }), false, "stale rejection must not authorize another retry");
+  db.close();
+
+  db = await Persistence.open(dbPath);
+  try {
+    db.finishInterruptedRuns("2026-11-10T00:20:00.000Z");
+    assert.equal(db.getRun(retryRunId)?.status, "interrupted");
+    assert.equal(db.getIdentityVerificationHold()?.reason, "identity_recovery_started");
+    assert.equal(db.getIdentityVerificationHold()?.sourceRunId, retryRunId);
+    assert.equal(db.restoreSubmissionRetry({ previousHold, retryRunId: sourceRunId }), false);
+    assert.equal(db.clearSubmissionHoldOwnedByRun("abc123", sourceRunId), false);
+  } finally {
+    db.close();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("Persistence recovers interrupted runs before creating a retry run", async () => {
@@ -358,6 +445,12 @@ test("Persistence backfills unresolved legacy submissions until a later decisive
   legacy.close();
 
   let db = await Persistence.open(dbPath);
+  assert.equal(db.getRun(1)?.status, "failed");
+  assert.equal(
+    db.getRun(1)?.errorSummary,
+    "Legacy run ended before every requested video produced a result.",
+  );
+  assert.equal(db.getRun(3)?.status, "completed");
   assert.deepEqual(
     db.getSubmissionHolds().map((hold) => hold.videoId).sort(),
     ["carried", "held", "overlap", "tied"],

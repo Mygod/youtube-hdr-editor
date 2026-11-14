@@ -10,7 +10,8 @@ interface FixtureOptions {
   preflight?: "silent" | "prompt" | "failed" | "stalled";
   transport?: "response" | "failed" | "stalled";
   response?: Record<string, unknown>;
-  editor?: "wrong_video" | "missing_version" | "unrelated_edit";
+  editor?: "wrong_video" | "missing_version" | "unrelated_edit" | "original_video" | "missing_version_after_edits" |
+    "unloaded_original" | "empty_version";
 }
 
 interface FixtureRequest {
@@ -37,7 +38,7 @@ async function prepareEditor(page: Page, options: FixtureOptions = {}) {
       if (options.transport === "failed") await route.abort();
       else await route.fulfill({ json: options.response ?? { executionStatus: "EDIT_EXECUTION_STATUS_SCHEDULED" } });
     } else {
-      await route.fulfill({ contentType: "text/html", body: "<!doctype html><ytve-app></ytve-app>" });
+      await route.fulfill({ contentType: "text/html", body: "<!doctype html><ytve-app></ytve-app><ytve-control-bar></ytve-control-bar>" });
     }
   });
   await page.goto("https://studio.youtube.com/fixture");
@@ -73,9 +74,22 @@ async function prepareEditor(page: Page, options: FixtureOptions = {}) {
         return result;
       },
     };
+    const original = { isOriginal: true, originalVideoDurationMs: 10_034,
+      allRemainingSegments: [{ start: { millis: 0 }, end: { millis: 10_034 } }] };
+    const edited = { isOriginal: false, originalVideoDurationMs: 10_034,
+      videoEdit: { trimEdit: { videoSegments: [{ start: { millis: 17 }, end: { millis: 10_000 } }] } },
+      allRemainingSegments: [{ start: { millis: 17 }, end: { millis: 10_000 } }] };
+    const unversioned = ["missing_version", "original_video", "missing_version_after_edits", "unloaded_original"];
+    Object.assign(document.querySelector("ytve-control-bar")!, { polymerController: {
+      fetchedLastPublishedEdits: settings.editor === "missing_version" ? undefined : {
+        status: settings.editor === "unloaded_original" ? "LOADING" : "SUCCESS",
+        data: settings.editor === "original_video" || settings.editor === "unloaded_original" ? original : edited,
+      },
+    } });
     Object.assign(document.querySelector("ytve-app")!, { polymerController: {
       videoId: settings.editor === "wrong_video" ? "other" : "abc123",
-      lastPublishedEditVersion: settings.editor === "missing_version" ? undefined : "4",
+      lastPublishedEditVersion: unversioned.includes(settings.editor ?? "") ? undefined :
+        settings.editor === "empty_version" ? "" : "4",
       plugins: [{ fillEditVideoRequest(body: Record<string, unknown>) {
         body.videoEdit = { trimEdit: { videoSegments: [{ start: { millis: 34 }, end: { millis: 10_000 } }] } };
         if (settings.editor === "unrelated_edit") body.audioEdit = {};
@@ -117,6 +131,22 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
       },
     }]);
     assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.sharedClientUnchanged()), true);
+  });
+
+  await context.test("a confirmed never-edited video sends one trim without a base version", async (t) => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const requests = await prepareEditor(page, { editor: "original_video" });
+    assert.deepEqual(await submitDirectEdit(page, "abc123", {
+      timeoutMs: 1_000, identityDialogSelector, beginSubmission: () => true,
+    }), { state: "accepted" });
+    assert.deepEqual(requests, [{
+      path: "/youtubei/v1/video_editor/edit_video", httpMethod: "POST",
+      body: {
+        videoEdit: { trimEdit: { videoSegments: [{ start: { millis: 34 }, end: { millis: 10_000 } }] } },
+        externalVideoId: "abc123", context: { proof: "fixture-fresh-proof" },
+      },
+    }]);
   });
 
   for (const allowSubmission of [true, false]) {
@@ -162,6 +192,7 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
   for (const scenario of [
     { preflight: "failed" }, { preflight: "stalled" },
     { editor: "wrong_video" }, { editor: "missing_version" }, { editor: "unrelated_edit" },
+    { editor: "missing_version_after_edits" }, { editor: "unloaded_original" }, { editor: "empty_version" },
   ] as const) {
     await context.test(`preparation failure sends nothing: ${JSON.stringify(scenario)}`, async (t) => {
       const page = await browser.newPage();

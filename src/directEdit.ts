@@ -30,6 +30,10 @@ interface EditorController {
   };
 }
 
+interface PublishedEditsController {
+  fetchedLastPublishedEdits?: { status?: string; data?: { isOriginal?: unknown; videoEdit?: unknown } };
+}
+
 interface DirectAttempt {
   request: EditRequest;
   send: RequestService["makeRequest"];
@@ -56,9 +60,23 @@ export async function submitDirectEdit(
     attempt = await page.evaluateHandle((expectedVideoId): DirectAttempt => {
       const app = (document.querySelector("ytve-app") as
         (HTMLElement & { polymerController?: EditorController }) | null)?.polymerController;
-      if (!app || app.videoId !== expectedVideoId || !Array.isArray(app.plugins) ||
-          typeof app.lastPublishedEditVersion !== "string" || !app.lastPublishedEditVersion) {
-        throw new Error("Studio's prepared editor or edit version is unavailable.");
+      if (!app || app.videoId !== expectedVideoId || !Array.isArray(app.plugins)) {
+        throw new Error("Studio's prepared editor is unavailable.");
+      }
+      const baseVersion = app.lastPublishedEditVersion;
+      if (baseVersion === undefined) {
+        // A never-edited video has no version. Omitting it is only safe once Studio's
+        // loaded published state confirms the original, or a stale editor could
+        // overwrite earlier trims without the server's version check.
+        const published = (document.querySelector("ytve-control-bar") as
+          (HTMLElement & { polymerController?: PublishedEditsController }) | null)
+          ?.polymerController?.fetchedLastPublishedEdits;
+        if (published?.status !== "SUCCESS" || published.data?.isOriginal !== true ||
+            published.data.videoEdit !== undefined) {
+          throw new Error("Studio's edit version is unavailable and the video is not confirmed unedited.");
+        }
+      } else if (typeof baseVersion !== "string" || !baseVersion) {
+        throw new Error("Studio's edit version is malformed.");
       }
       const body: Record<string, unknown> = {};
       for (const plugin of app.plugins) plugin.fillEditVideoRequest?.(body);
@@ -78,7 +96,7 @@ export async function submitDirectEdit(
         path: `/${service.videoEditorApi.gapiVersion}/video_editor/edit_video`,
         httpMethod: "POST",
         methodId: "youtubei.video_editor.edit_video",
-        body: { ...body, externalVideoId: expectedVideoId, baseVersion: app.lastPublishedEditVersion,
+        body: { ...body, externalVideoId: expectedVideoId, ...(baseVersion === undefined ? {} : { baseVersion }),
           context: service.baseContextFactory() },
       };
       const state: DirectAttempt = {

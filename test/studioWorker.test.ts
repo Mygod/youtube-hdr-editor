@@ -21,6 +21,7 @@ import {
   STUDIO_SAVE_DIALOG_SELECTOR,
   STUDIO_SAVE_REJECTED_BANNER_SELECTOR,
   waitForPostSaveOutcome,
+  waitForSaveEnabled,
 } from "../src/studioWorker.ts";
 
 test("uses only structural Studio processing selectors", () => {
@@ -311,6 +312,64 @@ test("post-save observation recognizes a structurally scoped video-editor warnin
       </ytcp-top-banner>
     `);
     assert.equal(await waitForPostSaveOutcome(page, 50), "outcome_unknown");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("save enablement recognizes legacy and class-only Studio save buttons", {
+  skip: chromiumExecutable ? false : "No Chromium executable is available",
+}, async (context) => {
+  const browser = await chromium.launch({
+    executablePath: chromiumExecutable,
+    headless: true,
+    args: ["--no-sandbox"],
+  }).catch((error) => {
+    context.skip(`Chromium cannot launch in this environment: ${String(error)}`);
+    return null;
+  });
+  if (!browser) {
+    return;
+  }
+  const page = await browser.newPage();
+  const classOnlyMarkup = (disabled: "true" | "false") => `
+    <ytve-control-bar><div id="save-buttons">
+      <ytcp-button class="ytveControlBarDiscardButton" type="tonal" aria-disabled="false">
+        <ytcp-button-shape><button aria-label="Discard" aria-disabled="false">Discard</button></ytcp-button-shape>
+      </ytcp-button>
+      <div class="ytveControlBarSaveContainer">
+        <ytcp-button class="ytveControlBarSaveButton widgetsWizYtcpTooltipHost" type="filled" aria-disabled="${disabled}">
+          <ytcp-button-shape><button aria-label="Save" aria-disabled="${disabled}">Save</button></ytcp-button-shape>
+        </ytcp-button>
+      </div>
+    </div></ytve-control-bar>`;
+
+  try {
+    await page.setContent(`
+      <ytve-control-bar>
+        <ytcp-button id="save-button" aria-disabled="false"><button>Save</button></ytcp-button>
+      </ytve-control-bar>
+    `);
+    assert.equal(await waitForSaveEnabled(page, 500), true);
+
+    await page.setContent(classOnlyMarkup("false"));
+    assert.equal(await waitForSaveEnabled(page, 500), true);
+
+    await page.setContent(classOnlyMarkup("true"));
+    assert.equal(await waitForSaveEnabled(page, 300), false);
+
+    const pending = waitForSaveEnabled(page, 2_000);
+    await page.evaluate(() => {
+      window.setTimeout(() => {
+        const host = document.querySelector("ytcp-button.ytveControlBarSaveButton")!;
+        host.setAttribute("aria-disabled", "false");
+        host.querySelector("button")!.setAttribute("aria-disabled", "false");
+      }, 50);
+    });
+    assert.equal(await pending, true);
+
+    await page.setContent('<div id="save-buttons"><ytcp-button class="ytveControlBarDiscardButton"></ytcp-button></div>');
+    assert.equal(await waitForSaveEnabled(page, 300), false);
   } finally {
     await browser.close();
   }

@@ -12,6 +12,8 @@ interface FixtureOptions {
   response?: Record<string, unknown>;
   editor?: "wrong_video" | "missing_version" | "unrelated_edit" | "original_video" | "missing_version_after_edits" |
     "unloaded_original" | "empty_version";
+  /** Where Studio exposes the published edits: the current entity cache (default) or the legacy control bar. */
+  published?: "entity_cache" | "control_bar" | "both" | "conflicting" | "other_video_entity";
 }
 
 interface FixtureRequest {
@@ -80,12 +82,24 @@ async function prepareEditor(page: Page, options: FixtureOptions = {}) {
       videoEdit: { trimEdit: { videoSegments: [{ start: { millis: 17 }, end: { millis: 10_000 } }] } },
       allRemainingSegments: [{ start: { millis: 17 }, end: { millis: 10_000 } }] };
     const unversioned = ["missing_version", "original_video", "missing_version_after_edits", "unloaded_original"];
-    Object.assign(document.querySelector("ytve-control-bar")!, { polymerController: {
-      fetchedLastPublishedEdits: settings.editor === "missing_version" ? undefined : {
-        status: settings.editor === "unloaded_original" ? "LOADING" : "SUCCESS",
-        data: settings.editor === "original_video" || settings.editor === "unloaded_original" ? original : edited,
-      },
-    } });
+    const published = settings.editor === "missing_version" ? undefined : {
+      status: settings.editor === "unloaded_original" ? "LOADING" : "SUCCESS",
+      data: settings.editor === "original_video" || settings.editor === "unloaded_original" ? original : edited,
+    };
+    const source = settings.published ?? "entity_cache";
+    if (source === "control_bar" || source === "both" || source === "conflicting") {
+      Object.assign(document.querySelector("ytve-control-bar")!, { polymerController: {
+        fetchedLastPublishedEdits: published,
+      } });
+    }
+    if (source !== "control_bar") {
+      Object.assign(document.querySelector("ytve-app")!, { entityCache: { entitiesWithoutMask: {
+        "#VideoLastPublishedEdits": {
+          [source === "other_video_entity" ? "other" : "abc123"]:
+            source === "conflicting" ? { status: "SUCCESS", data: edited } : published,
+        },
+      } } });
+    }
     Object.assign(document.querySelector("ytve-app")!, { polymerController: {
       videoId: settings.editor === "wrong_video" ? "other" : "abc123",
       lastPublishedEditVersion: unversioned.includes(settings.editor ?? "") ? undefined :
@@ -133,21 +147,23 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
     assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.sharedClientUnchanged()), true);
   });
 
-  await context.test("a confirmed never-edited video sends one trim without a base version", async (t) => {
-    const page = await browser.newPage();
-    t.after(() => page.close());
-    const requests = await prepareEditor(page, { editor: "original_video" });
-    assert.deepEqual(await submitDirectEdit(page, "abc123", {
-      timeoutMs: 1_000, identityDialogSelector, beginSubmission: () => true,
-    }), { state: "accepted" });
-    assert.deepEqual(requests, [{
-      path: "/youtubei/v1/video_editor/edit_video", httpMethod: "POST",
-      body: {
-        videoEdit: { trimEdit: { videoSegments: [{ start: { millis: 34 }, end: { millis: 10_000 } }] } },
-        externalVideoId: "abc123", context: { proof: "fixture-fresh-proof" },
-      },
-    }]);
-  });
+  for (const published of ["entity_cache", "control_bar", "both"] as const) {
+    await context.test(`a confirmed never-edited video sends one trim without a base version (${published})`, async (t) => {
+      const page = await browser.newPage();
+      t.after(() => page.close());
+      const requests = await prepareEditor(page, { editor: "original_video", published });
+      assert.deepEqual(await submitDirectEdit(page, "abc123", {
+        timeoutMs: 1_000, identityDialogSelector, beginSubmission: () => true,
+      }), { state: "accepted" });
+      assert.deepEqual(requests, [{
+        path: "/youtubei/v1/video_editor/edit_video", httpMethod: "POST",
+        body: {
+          videoEdit: { trimEdit: { videoSegments: [{ start: { millis: 34 }, end: { millis: 10_000 } }] } },
+          externalVideoId: "abc123", context: { proof: "fixture-fresh-proof" },
+        },
+      }]);
+    });
+  }
 
   for (const allowSubmission of [true, false]) {
     await context.test(`delayed authentication cannot send an extra edit (hold acquired: ${allowSubmission})`, async (t) => {
@@ -168,10 +184,12 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
   for (const scenario of [
     { name: "explicit authentication rejection", response: challenge, expected: "identity_rejected" },
     { name: "challenge with contradictory acceptance", response: { ...challenge, executionStatus: "EDIT_EXECUTION_STATUS_SCHEDULED" }, expected: "unknown" },
-    { name: "error with contradictory acceptance", response: { error: { code: 500 }, executionStatus: "EDIT_EXECUTION_STATUS_SCHEDULED" }, expected: "unknown" },
-    { name: "empty response", response: {}, expected: "unknown" },
-    { name: "unrecognized execution status", response: { executionStatus: "FUTURE_STATUS" }, expected: "unknown" },
-    { name: "lost response", transport: "failed", expected: "unknown" },
+    { name: "error with contradictory acceptance", response: { error: { code: 500 }, executionStatus: "EDIT_EXECUTION_STATUS_SCHEDULED" }, expected: "unknown",
+      detail: 'executionStatus=EDIT_EXECUTION_STATUS_SCHEDULED error={"code":500}' },
+    { name: "empty response", response: {}, expected: "unknown", detail: "executionStatus=none" },
+    { name: "unrecognized execution status", response: { executionStatus: "FUTURE_STATUS" }, expected: "unknown",
+      detail: "executionStatus=FUTURE_STATUS" },
+    { name: "lost response", transport: "failed", expected: "unknown", detail: "transport error:" },
     { name: "response timeout", transport: "stalled", expected: "unknown" },
   ] as const) {
     await context.test(scenario.name, async (t) => {
@@ -184,6 +202,9 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
         beginSubmission: () => { claims++; return true; },
       });
       assert.equal(result.state, scenario.expected);
+      if ("detail" in scenario) {
+        assert.ok("summary" in result && result.summary.includes(scenario.detail), JSON.stringify(result));
+      }
       assert.equal(claims, 1);
       assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.calls), 1);
     });
@@ -193,16 +214,25 @@ test("direct edit protocol with an isolated browser fixture", { skip: !executabl
     { preflight: "failed" }, { preflight: "stalled" },
     { editor: "wrong_video" }, { editor: "missing_version" }, { editor: "unrelated_edit" },
     { editor: "missing_version_after_edits" }, { editor: "unloaded_original" }, { editor: "empty_version" },
+    { editor: "missing_version", published: "control_bar" },
+    { editor: "missing_version_after_edits", published: "control_bar" },
+    { editor: "unloaded_original", published: "control_bar" },
+    { editor: "original_video", published: "conflicting" },
+    { editor: "original_video", published: "other_video_entity" },
   ] as const) {
     await context.test(`preparation failure sends nothing: ${JSON.stringify(scenario)}`, async (t) => {
       const page = await browser.newPage();
       t.after(() => page.close());
       const requests = await prepareEditor(page, scenario);
+      // Count claims rather than throwing: submitDirectEdit catches errors, so a throwing
+      // callback would also report "unavailable" and hide a preparation that wrongly succeeded.
+      let claims = 0;
       const result = await submitDirectEdit(page, "abc123", {
         timeoutMs: "preflight" in scenario && scenario.preflight === "stalled" ? 100 : 1_000,
-        identityDialogSelector, beginSubmission: () => { assert.fail("Must not claim a save"); },
+        identityDialogSelector, beginSubmission: () => { claims++; return false; },
       });
       assert.equal(result.state, "unavailable");
+      assert.equal(claims, 0);
       assert.deepEqual(requests, []);
       // A preflight that completes after the timeout still cannot send the edit.
       if ("preflight" in scenario && scenario.preflight === "stalled") {

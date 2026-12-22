@@ -7,6 +7,11 @@ import { ensureDir, sanitizeFileComponent, timestampLabel } from "./fs-utils.ts"
 import { RecoveryBrowser } from "./recoveryBrowser.ts";
 import { SaveEvidence } from "./saveEvidence.ts";
 import { submitDirectEdit } from "./directEdit.ts";
+import {
+  classifyProcessingStatus,
+  describeProcessingStatus,
+  trackProcessingStatus,
+} from "./processingStatus.ts";
 import type {
   BadgeState,
   StudioResult,
@@ -59,6 +64,11 @@ export const STUDIO_OPERATIONAL_ERROR_DIALOG_SELECTOR =
   "ytcp-permanent-operational-error-manager tp-yt-paper-dialog:not([aria-hidden='true'])";
 export const STUDIO_SAVE_REJECTED_BANNER_SELECTOR =
   "ytcp-top-banner[banner-location='VIDEO_EDITOR'] ytcp-banner.warning.opened";
+// Studio dropped id="save-button" around 2026-12-15; the host is now identified by class only.
+export const STUDIO_SAVE_BUTTON_HOST_SELECTORS = [
+  "#save-button",
+  "ytve-control-bar ytcp-button.ytveControlBarSaveButton",
+];
 const SHELL_SETTLE_TIMEOUT_MS = 200;
 const LOGIN_TIMEOUT_MS = 20_000;
 const SIGN_IN_PROMPT_TIMEOUT_MS = 500;
@@ -66,6 +76,8 @@ const DIRECT_EDITOR_READY_TIMEOUT_MS = 4_000;
 const EDITOR_READY_TIMEOUT_MS = 5_000;
 const CONTROL_DISCOVERY_TIMEOUT_MS = 4_000;
 const SAVE_ENABLE_TIMEOUT_MS = 7_500;
+// Studio answered within 3.2-5.5 s of navigation in 2026-12-21 measurements.
+const PROCESSING_STATUS_TIMEOUT_MS = 15_000;
 const CONFIRM_DIALOG_VISIBLE_TIMEOUT_MS = 2_500;
 const CONFIRM_DIALOG_APPLY_ENABLE_TIMEOUT_MS = 4_000;
 const POST_SAVE_CONFIRMATION_TIMEOUT_MS = 20_000;
@@ -200,6 +212,19 @@ export class StudioSession {
     videoId: string,
     policy: StudioRunPolicy,
   ): Promise<StudioResult> {
+    const result = await this.#runVideo(videoId, policy);
+    // Keep Studio's own status with every result: it is the evidence for when edits finish.
+    const report = trackProcessingStatus(this.#page).latest(videoId);
+    if (report) {
+      result.summary = `${result.summary} Studio processing ${describeProcessingStatus(report)}.`;
+    }
+    return result;
+  }
+
+  async #runVideo(
+    videoId: string,
+    policy: StudioRunPolicy,
+  ): Promise<StudioResult> {
     const diagnostics: string[] = [];
     const directEditorUrl = buildStudioEditorUrl(videoId);
     const page = this.#page;
@@ -209,6 +234,7 @@ export class StudioSession {
         await closeExtraPages(this.#context, page);
       }
       page.setDefaultTimeout(this.#options.timeoutMs);
+      trackProcessingStatus(page).reset(videoId);
 
       const directState = await openDirectEditor(page, directEditorUrl, this.#options);
       if (directState === "sign_in_required") {
@@ -557,6 +583,15 @@ async function handleEditorPage(
     return buildProcessingResult(studioPath, badgeState, diagnostics);
   }
 
+  // The editor is interactive before Studio knows whether an earlier edit is still
+  // processing, so only Studio's own status answer can show that the video is idle.
+  const processingStatus = await trackProcessingStatus(page).waitForStatus(videoId, PROCESSING_STATUS_TIMEOUT_MS);
+  logStage(videoId, `processing_status ${describeProcessingStatus(processingStatus)}`);
+  const processingState = classifyProcessingStatus(processingStatus?.status);
+  if (processingState === "busy") {
+    return buildProcessingResult(studioPath, badgeState, diagnostics, processingStatus?.status);
+  }
+
   if (policy.mode === "observe_only") {
     logStage(
       videoId,
@@ -571,6 +606,20 @@ async function handleEditorPage(
       editorState: "submission_held",
       finalStatus: "submission_suppressed",
       summary,
+      diagnostics,
+    };
+  }
+
+  if (processingState !== "idle") {
+    diagnostics.push(...(await maybeCaptureDiagnostics(page, videoId, options, "processing-status-unavailable")));
+    return {
+      studioPath,
+      badgeState,
+      editorState: "not_available",
+      finalStatus: "studio_not_available",
+      summary: processingStatus ?
+        `Studio reported an unrecognized processing status (${processingStatus.status}); no trim was attempted.` :
+        "Studio did not report whether an earlier edit is still processing; no trim was attempted.",
       diagnostics,
     };
   }
@@ -713,6 +762,11 @@ async function handleEditorPage(
     }
   }
 
+  if (await detectStudioProcessingState(page)) {
+    logStage(videoId, "processing_detected_before_submission");
+    return buildProcessingResult(studioPath, badgeState, diagnostics);
+  }
+
   const directOutcome = options.headless && options.browserName === "chromium" ?
     await submitDirectEdit(page, videoId, {
       beginSubmission: policy.beginSubmission,
@@ -747,8 +801,13 @@ async function handleEditorPage(
     if (directOutcome.state === "accepted") {
       // A scheduled response alone is insufficient. Navigation also cancels any
       // pending prompt from the isolated, non-submitting authentication preflight.
+      // Only a status requested after the edit counts: the video was idle before it.
+      const tracker = trackProcessingStatus(page);
+      tracker.reset(videoId);
       await openDirectEditor(page, buildStudioEditorUrl(videoId), options);
-      if (await confirmStudioProcessingState(page)) {
+      const statusAfterSave = await tracker.waitForStatus(videoId, PROCESSING_STATUS_TIMEOUT_MS);
+      logStage(videoId, `processing_status_after_save ${describeProcessingStatus(statusAfterSave)}`);
+      if (classifyProcessingStatus(statusAfterSave?.status) === "busy" || await confirmStudioProcessingState(page)) {
         logStage(videoId, "processing_confirmed_after_direct_save");
         return buildSaveSubmittedResult(studioPath, badgeState, diagnostics);
       }
@@ -986,11 +1045,11 @@ async function readTimestampValue(locator: Locator): Promise<string> {
     .catch(() => "");
 }
 
-async function waitForSaveEnabled(page: Page, timeoutMs: number): Promise<boolean> {
+export async function waitForSaveEnabled(page: Page, timeoutMs: number): Promise<boolean> {
   return await page
-    .evaluate(async ({ timeoutMs }) => {
+    .evaluate(async ({ timeoutMs, hostSelector }) => {
       const readEnabledState = (): boolean | null => {
-        const host = document.querySelector("#save-button");
+        const host = document.querySelector(hostSelector);
         if (!host) {
           return null;
         }
@@ -1032,7 +1091,7 @@ async function waitForSaveEnabled(page: Page, timeoutMs: number): Promise<boolea
 
         const timer = window.setTimeout(() => finish(false), timeoutMs);
       });
-    }, { timeoutMs })
+    }, { timeoutMs, hostSelector: STUDIO_SAVE_BUTTON_HOST_SELECTORS.join(", ") })
     .catch(() => false);
 }
 
@@ -1573,13 +1632,16 @@ function buildProcessingResult(
   studioPath: "direct_editor",
   badgeState: BadgeState,
   diagnostics: string[],
+  processingStatus?: string,
 ): StudioResult {
   return {
     studioPath,
     badgeState,
     editorState: "not_entered",
     finalStatus: "processing_pending_edits",
-    summary: "Studio indicates the video edit is still processing.",
+    summary: processingStatus ?
+      `Studio indicates the video edit is still processing (${processingStatus}).` :
+      "Studio indicates the video edit is still processing.",
     diagnostics,
   };
 }
@@ -1611,7 +1673,7 @@ function locateCutButton(page: Page): Locator {
 
 function locateSaveButton(page: Page): Locator {
   return page
-    .locator("#save-button button, #save-button")
+    .locator(STUDIO_SAVE_BUTTON_HOST_SELECTORS.flatMap((host) => [`${host} button`, host]).join(", "))
     .first();
 }
 

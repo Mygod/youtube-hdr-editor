@@ -140,8 +140,13 @@ sudo loginctl enable-linger "$USER"
 ## How `--rerun` Works
 
 `yarn rerun` runs public and Studio checks for the full configured `videoIds` list every
-time. SQLite submission holds prevent it from making another permanent edit after an
-unknown save outcome. A confirmed authentication rejection permits one retry on a later
+time. Before any trim it waits for Studio's own processing status for that video
+(`get_video_processing_status`); the editor becomes interactive seconds before Studio
+marks an earlier edit as still processing, so the page alone is not trusted. A trim is
+attempted only when Studio reports the video idle; `PROCESSING_NON_PRIMARY_ASSETS`
+counts as busy, and a missing or unrecognized status means no trim. Each result records
+the status Studio reported. SQLite submission holds prevent it from making another
+permanent edit after an unknown save outcome. A confirmed authentication rejection permits one retry on a later
 scheduled run. Identity verification is an account-wide gate; other videos stay
 observation-only until that hold is recovered. A
 hold is released only after Studio reports processing or HDR is detected. `yarn status`

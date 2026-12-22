@@ -30,8 +30,19 @@ interface EditorController {
   };
 }
 
+interface PublishedEdits {
+  status?: string;
+  data?: { isOriginal?: unknown; videoEdit?: unknown };
+}
+
+/** Legacy Polymer ytve-control-bar, replaced around 2026-12-15. */
 interface PublishedEditsController {
-  fetchedLastPublishedEdits?: { status?: string; data?: { isOriginal?: unknown; videoEdit?: unknown } };
+  fetchedLastPublishedEdits?: PublishedEdits;
+}
+
+/** ytve-app's entity cache, keyed by entity type and then by video ID. */
+interface EditorEntityCache {
+  entitiesWithoutMask?: Record<string, Record<string, PublishedEdits | undefined> | undefined>;
 }
 
 interface DirectAttempt {
@@ -39,6 +50,7 @@ interface DirectAttempt {
   send: RequestService["makeRequest"];
   preflight: "pending" | "ready" | "failed";
   response: EditResponse | undefined;
+  transportError?: string;
   finished: boolean;
 }
 
@@ -58,8 +70,9 @@ export async function submitDirectEdit(
   let submissionStarted = false;
   try {
     attempt = await page.evaluateHandle((expectedVideoId): DirectAttempt => {
-      const app = (document.querySelector("ytve-app") as
-        (HTMLElement & { polymerController?: EditorController }) | null)?.polymerController;
+      const appElement = document.querySelector("ytve-app") as
+        (HTMLElement & { polymerController?: EditorController; entityCache?: EditorEntityCache }) | null;
+      const app = appElement?.polymerController;
       if (!app || app.videoId !== expectedVideoId || !Array.isArray(app.plugins)) {
         throw new Error("Studio's prepared editor is unavailable.");
       }
@@ -67,12 +80,16 @@ export async function submitDirectEdit(
       if (baseVersion === undefined) {
         // A never-edited video has no version. Omitting it is only safe once Studio's
         // loaded published state confirms the original, or a stale editor could
-        // overwrite earlier trims without the server's version check.
-        const published = (document.querySelector("ytve-control-bar") as
-          (HTMLElement & { polymerController?: PublishedEditsController }) | null)
-          ?.polymerController?.fetchedLastPublishedEdits;
-        if (published?.status !== "SUCCESS" || published.data?.isOriginal !== true ||
-            published.data.videoEdit !== undefined) {
+        // overwrite earlier trims without the server's version check. Every source
+        // Studio exposes must agree, and at least one must be present.
+        const sources = [
+          (document.querySelector("ytve-control-bar") as
+            (HTMLElement & { polymerController?: PublishedEditsController }) | null)
+            ?.polymerController?.fetchedLastPublishedEdits,
+          appElement?.entityCache?.entitiesWithoutMask?.["#VideoLastPublishedEdits"]?.[expectedVideoId],
+        ].filter((published) => published !== undefined);
+        if (sources.length === 0 || !sources.every((published) => published.status === "SUCCESS" &&
+            published.data?.isOriginal === true && published.data.videoEdit === undefined)) {
           throw new Error("Studio's edit version is unavailable and the video is not confirmed unedited.");
         }
       } else if (typeof baseVersion !== "string" || !baseVersion) {
@@ -131,7 +148,10 @@ export async function submitDirectEdit(
       // One call only: the lower-level client has no authentication retry wrapper.
       state.send(structuredClone(state.request)).then(
         (response) => { state.response = response; state.finished = true; },
-        () => { state.finished = true; },
+        (error) => {
+          state.transportError = String(error instanceof Error ? error.message : error).slice(0, 300);
+          state.finished = true;
+        },
       );
     });
     await page.waitForFunction((state) => state.finished, attempt, { timeout: options.timeoutMs })
@@ -147,7 +167,17 @@ export async function submitDirectEdit(
         .includes(response?.executionStatus ?? "")) {
         return { state: "accepted" };
       }
-      return { state: "unknown", summary: "The direct edit request did not return a definitive outcome; retries are held." };
+      // Keep what YouTube actually returned, so an ambiguous outcome can be diagnosed later.
+      const detail = state.transportError !== undefined ? `transport error: ${state.transportError}` :
+        response === undefined ? "no response body" : [
+          `executionStatus=${response.executionStatus ?? "none"}`,
+          ...(challenge?.type ? [`challenge=${challenge.type}`] : []),
+          ...(response.error !== undefined ? [`error=${JSON.stringify(response.error).slice(0, 300)}`] : []),
+        ].join(" ");
+      return {
+        state: "unknown",
+        summary: `The direct edit request did not return a definitive outcome (${detail}); retries are held.`,
+      };
     });
   } catch (error) {
     return {
